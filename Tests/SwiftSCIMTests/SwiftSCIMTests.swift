@@ -81,26 +81,32 @@ import FoundationNetworking
     #expect(queryItems.contains { $0.name == "count" && $0.value == "10" })
 }
 
-@Test func scimClientInitialization() async {
-    let baseURL = URL(string: "https://api.example.com/scim/v2")!
-    let authProvider = await BearerTokenAuthenticationProvider(token: "test-token")
-    
+@Test func scimClientIsASendableValue() async {
+    // SCIMClient is a Sendable value now, so constructing one needs no `await`
+    // and it can be captured by a concurrent task directly.
     let client = SCIMClient(
-        baseURL: baseURL,
-        authenticationProvider: authProvider
+        baseURL: URL(string: "https://api.example.com/scim/v2")!,
+        authenticationProvider: BearerTokenAuthenticationProvider(token: "test-token")
     )
-    
-    #expect(client != nil)
+
+    await withTaskGroup(of: Bool.self) { group in
+        for _ in 0..<4 {
+            group.addTask { _ = client; return true }
+        }
+        for await result in group { #expect(result) }
+    }
 }
 
 @Test func bearerTokenAuthentication() async throws {
-    let authProvider = await BearerTokenAuthenticationProvider(token: "test-token")
+    let authProvider = BearerTokenAuthenticationProvider(token: "test-token")
     let isValid = await authProvider.isValid
     #expect(isValid == true)
-    
+
+    #expect(try await authProvider.authenticationHeaders() == ["Authorization": "Bearer test-token"])
+
+    // The URLRequest-mutating form remains available as a protocol extension.
     var request = URLRequest(url: URL(string: "https://example.com")!)
     try await authProvider.authenticate(request: &request)
-    
     #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer test-token")
 }
 
@@ -151,16 +157,7 @@ final class MockURLProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
-@Suite(.serialized) struct SCIMClientNetworkTests {
-    private func makeClient() -> SCIMClient {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [MockURLProtocol.self]
-        return SCIMClient(
-            baseURL: URL(string: "https://api.example.com/scim/v2")!,
-            httpClient: URLSession(configuration: configuration)
-        )
-    }
-
+extension SCIMClientNetworkTests {
     @Test func patchUserFallsBackToGetOn204NoContent() async throws {
         let userJSON = Data("""
         {

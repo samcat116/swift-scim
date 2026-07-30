@@ -1,7 +1,7 @@
 import Foundation
 
 /// Framework-agnostic HTTP response representation for SCIM operations
-public struct SCIMResponse: Sendable {
+public struct SCIMResponse: Sendable, Hashable {
     /// HTTP status code
     public let statusCode: Int
 
@@ -24,7 +24,7 @@ public struct SCIMResponse: Sendable {
     /// Default JSON encoder configured for SCIM
     public static let defaultEncoder: JSONEncoder = {
         let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
+        encoder.dateEncodingStrategy = .scimISO8601
         encoder.outputFormatting = [.sortedKeys]
         return encoder
     }()

@@ -16,7 +16,7 @@ public protocol SCIMResource: Codable, Sendable {
 }
 
 /// Metadata about a SCIM resource
-public struct SCIMResourceMeta: Codable, Sendable {
+public struct SCIMResourceMeta: Codable, Sendable, Hashable {
     /// The name of the resource type
     public let resourceType: String?
     
@@ -88,3 +88,14 @@ public struct SCIMListResponse<T: SCIMResource>: Codable, Sendable {
         self.itemsPerPage = itemsPerPage
     }
 }
+
+// MARK: - Conditional Conformances
+
+// Provisioning is fundamentally a diffing problem, so callers need to compare
+// resources. Conditional conformance keeps these available without forcing
+// every generic payload to be equatable.
+extension SCIMMultiValuedAttribute: Equatable where T: Equatable {}
+extension SCIMMultiValuedAttribute: Hashable where T: Hashable {}
+
+extension SCIMListResponse: Equatable where T: Equatable {}
+extension SCIMListResponse: Hashable where T: Hashable {}

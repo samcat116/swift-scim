@@ -9,11 +9,11 @@ A Swift client library for SCIM (System for Cross-domain Identity Management) 2.
 - **Comprehensive filtering** - Result builder DSL for constructing SCIM filters
 - **Flexible authentication** - Bearer token, OAuth2, and custom authentication providers
 - **Full CRUD operations** - Complete support for creating, reading, updating, and deleting users and groups
-- **Search & pagination** - Advanced search with filtering, sorting, and pagination
+- **Search & pagination** - Advanced search with filtering, sorting, and `AsyncSequence` pagination
 - **PATCH operations** - Partial updates with type-safe PATCH operations
 - **Bulk operations** - Efficient batch operations for multiple resources
 - **Service discovery** - Query schemas, resource types, and service provider configuration
-- **Thread-safe design** - All types conform to Sendable for safe concurrent usage
+- **Data-race safe** - Every public type is `Sendable`; the client is an immutable value
 - **Framework agnostic** - Works with any Swift project, not tied to specific web frameworks
 
 ## Requirements
@@ -69,8 +69,9 @@ let authProvider = OAuth2AuthenticationProvider(
 
 #### Custom Authentication
 ```swift
-let authProvider = CustomAuthenticationProvider { request in
-    request.setValue("Custom auth-header", forHTTPHeaderField: "Authorization")
+// Providers return the headers to apply rather than mutating a URLRequest.
+let authProvider = CustomAuthenticationProvider {
+    ["Authorization": "Custom auth-header"]
 }
 ```
 
@@ -124,7 +125,9 @@ let users = try await client.findUsersByEmail("john@example.com")
 ```swift
 let users = try await client.searchUsers {
     SCIMFilterDSL.and(
-        SCIMFilterDSL.eq("active", "true"),
+        // Booleans and numbers have their own overloads, so they are emitted
+        // as unquoted literals: `active eq true`.
+        SCIMFilterDSL.eq("active", true),
         SCIMFilterDSL.or(
             SCIMFilterDSL.co("emails.value", "@example.com"),
             SCIMFilterDSL.eq("userType", "Employee")
@@ -133,9 +136,18 @@ let users = try await client.searchUsers {
 }
 ```
 
+Values are escaped when the filter string is built, so user-supplied input
+cannot inject additional filter syntax.
+
 #### Pagination
 ```swift
+// A single page
 let users = try await client.getAllUsers(startIndex: 1, count: 50)
+
+// Or walk every page lazily
+for try await user in client.users(matching: filter) {
+    try await process(user)
+}
 ```
 
 ### Group Operations

@@ -12,7 +12,7 @@ import Foundation
 /// - ge: greater than or equal
 /// - lt: less than
 /// - le: less than or equal
-/// - pr: present (has value)
+/// - pr: present (has a non-empty value)
 ///
 /// Example:
 /// ```swift
@@ -25,16 +25,19 @@ public struct SCIMFilterEvaluator {
     ///   - filter: The filter expression
     ///   - resource: The resource to evaluate
     /// - Returns: true if the resource matches the filter
-    public static func evaluate<R: SCIMResource>(_ filter: SCIMFilterExpression, against resource: R) throws -> Bool {
-        // Convert resource to dictionary for evaluation
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(resource)
-        guard let dictionary = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return false
-        }
+    public static func evaluate<R: SCIMResource>(
+        _ filter: SCIMFilterExpression,
+        against resource: R
+    ) throws(SCIMServerError) -> Bool {
+        try evaluate(filter, against: SCIMValue(encoding: resource))
+    }
 
-        return try evaluateExpression(filter, against: dictionary)
+    /// Evaluate a filter against an already-converted resource
+    public static func evaluate(
+        _ filter: SCIMFilterExpression,
+        against value: SCIMValue
+    ) throws(SCIMServerError) -> Bool {
+        try Compiled(filter).evaluate(against: value)
     }
 
     /// Filter a collection of resources
@@ -42,246 +45,332 @@ public struct SCIMFilterEvaluator {
     ///   - resources: The resources to filter
     ///   - filter: The filter expression
     /// - Returns: Resources matching the filter
-    public static func filter<R: SCIMResource>(_ resources: [R], with filter: SCIMFilterExpression) throws -> [R] {
-        try resources.filter { resource in
-            try evaluate(filter, against: resource)
+    ///
+    /// The filter is compiled once for the whole collection: dotted paths are
+    /// split and any value-path sub-filter (`emails[type eq "work"]`) is parsed
+    /// a single time rather than once per resource.
+    public static func filter<R: SCIMResource>(
+        _ resources: [R],
+        with filter: SCIMFilterExpression
+    ) throws(SCIMServerError) -> [R] {
+        let compiled = try Compiled(filter)
+        var matches: [R] = []
+        matches.reserveCapacity(resources.count)
+        for resource in resources {
+            if try compiled.evaluate(against: SCIMValue(encoding: resource)) {
+                matches.append(resource)
+            }
         }
+        return matches
+    }
+}
+
+// MARK: - Compiled Expression
+
+/// A filter expression with all per-resource-invariant work hoisted out.
+private indirect enum Compiled {
+    case constant(Bool)
+    case compare(path: [String], op: SCIMFilterOperator, value: SCIMComparisonValue)
+    case present(path: [String])
+    /// `emails[type eq "work"].value ew "@x.com"` — `remainder` may be empty,
+    /// in which case matching the sub-filter alone satisfies the expression.
+    case valuePath(attribute: String, inner: Compiled, remainder: [String], test: ValueTest?)
+    case and(Compiled, Compiled)
+    case or(Compiled, Compiled)
+    case not(Compiled)
+
+    struct ValueTest {
+        let op: SCIMFilterOperator
+        let value: SCIMComparisonValue
     }
 
-    /// Evaluate an expression against a dictionary
-    private static func evaluateExpression(_ expr: SCIMFilterExpression, against dictionary: [String: Any]) throws -> Bool {
-        switch expr {
+    init(_ expression: SCIMFilterExpression) throws(SCIMServerError) {
+        switch expression {
         case .empty:
-            return true
-
-        case .attribute(let attrPath, let op, let value):
-            return try evaluateAttribute(attrPath: attrPath, op: op, value: value, in: dictionary)
-
-        case .present(let attrPath):
-            return hasValue(atPath: attrPath, in: dictionary)
-
-        case .logical(let logicalOp, let left, let right):
-            let leftResult = try evaluateExpression(left, against: dictionary)
-            let rightResult = try evaluateExpression(right, against: dictionary)
-            switch logicalOp {
-            case .and:
-                return leftResult && rightResult
-            case .or:
-                return leftResult || rightResult
-            case .not:
-                // Not is typically unary, but handle here for completeness
-                return !leftResult
-            }
-
-        case .not(let inner):
-            return try !evaluateExpression(inner, against: dictionary)
+            self = .constant(true)
 
         case .group(let inner):
-            return try evaluateExpression(inner, against: dictionary)
+            self = try Compiled(inner)
+
+        case .not(let inner):
+            self = .not(try Compiled(inner))
+
+        case .logical(let op, let left, let right):
+            switch op {
+            case .and: self = .and(try Compiled(left), try Compiled(right))
+            case .or: self = .or(try Compiled(left), try Compiled(right))
+            case .not: self = .not(try Compiled(left))
+            }
+
+        case .present(let path):
+            if let valuePath = try Compiled.parseValuePath(path, test: nil) {
+                self = valuePath
+            } else {
+                self = .present(path: Compiled.split(path))
+            }
+
+        case .attribute(let path, let op, let value):
+            let test = ValueTest(op: op, value: value)
+            if let valuePath = try Compiled.parseValuePath(path, test: test) {
+                self = valuePath
+            } else {
+                self = .compare(path: Compiled.split(path), op: op, value: value)
+            }
         }
     }
 
-    /// Evaluate an attribute comparison
-    private static func evaluateAttribute(attrPath: String, op: SCIMFilterOperator, value: String, in dictionary: [String: Any]) throws -> Bool {
-        // Handle value path expressions like emails[type eq "work"].value
-        if attrPath.contains("[") {
-            return try evaluateValuePath(attrPath: attrPath, op: op, value: value, in: dictionary)
+    /// Split `emails[type eq "work"].value` into its parts, compiling the
+    /// bracketed sub-filter once.
+    private static func parseValuePath(
+        _ path: String,
+        test: ValueTest?
+    ) throws(SCIMServerError) -> Compiled? {
+        guard let open = path.firstIndex(of: "["), let close = path.lastIndex(of: "]") else {
+            return nil
+        }
+        guard open < close else {
+            throw .invalidFilter(detail: "Malformed value path: \(path)")
         }
 
-        // Navigate to the attribute value
-        let attrValue = navigateToValue(path: attrPath, in: dictionary)
-        return compareValue(attrValue, op: op, filterValue: value)
+        let attribute = String(path[path.startIndex..<open])
+        let subFilter = String(path[path.index(after: open)..<close])
+        let remainder = path[path.index(after: close)...]
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+
+        let inner = try Compiled(try SCIMFilterParser.parse(subFilter))
+        return .valuePath(
+            attribute: attribute,
+            inner: inner,
+            remainder: remainder.isEmpty ? [] : split(remainder),
+            test: test
+        )
     }
 
-    /// Evaluate a value path expression (e.g., emails[type eq "work"].value)
-    private static func evaluateValuePath(attrPath: String, op: SCIMFilterOperator, value: String, in dictionary: [String: Any]) throws -> Bool {
-        // Parse the value path
-        guard let bracketStart = attrPath.firstIndex(of: "["),
-              let bracketEnd = attrPath.firstIndex(of: "]") else {
-            return false
-        }
+    private static func split(_ path: String) -> [String] {
+        path.split(separator: ".").map(String.init)
+    }
 
-        let arrayAttr = String(attrPath[..<bracketStart])
-        let filterPart = String(attrPath[attrPath.index(after: bracketStart)..<bracketEnd])
-        let remainingPath = attrPath.index(after: bracketEnd) < attrPath.endIndex
-            ? String(attrPath[attrPath.index(after: bracketEnd)...]).trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            : nil
+    // MARK: Evaluation
 
-        // Get the array
-        guard let array = dictionary[arrayAttr] as? [[String: Any]] else {
-            return false
-        }
+    func evaluate(against value: SCIMValue) throws(SCIMServerError) -> Bool {
+        switch self {
+        case .constant(let result):
+            return result
 
-        // Parse the inner filter
-        let innerFilter = try SCIMFilterParser.parse(filterPart)
+        case .and(let left, let right):
+            guard try left.evaluate(against: value) else { return false }
+            return try right.evaluate(against: value)
 
-        // Find matching elements and evaluate
-        for element in array {
-            if try evaluateExpression(innerFilter, against: element) {
-                // Element matches the filter
-                if let remaining = remainingPath, !remaining.isEmpty {
-                    // Navigate to the sub-attribute and compare
-                    let subValue = navigateToValue(path: remaining, in: element)
-                    if compareValue(subValue, op: op, filterValue: value) {
-                        return true
-                    }
-                } else {
-                    // Compare the entire element (shouldn't happen in practice)
+        case .or(let left, let right):
+            if try left.evaluate(against: value) { return true }
+            return try right.evaluate(against: value)
+
+        case .not(let inner):
+            return try !inner.evaluate(against: value)
+
+        case .present(let path):
+            return SCIMComparison.isPresent(Compiled.navigate(path, in: value))
+
+        case .compare(let path, let op, let literal):
+            return SCIMComparison.matches(Compiled.navigate(path, in: value), op: op, literal: literal)
+
+        case .valuePath(let attribute, let inner, let remainder, let test):
+            guard let elements = value[attribute]?.arrayValue else { return false }
+            for element in elements {
+                guard try inner.evaluate(against: element) else { continue }
+                guard let test else { return true }
+                let target = remainder.isEmpty ? element : Compiled.navigate(remainder, in: element)
+                if SCIMComparison.matches(target, op: test.op, literal: test.value) {
                     return true
                 }
             }
+            return false
         }
-
-        return false
     }
 
-    /// Navigate to a value using a dot-separated path
-    private static func navigateToValue(path: String, in dictionary: [String: Any]) -> Any? {
-        let components = path.split(separator: ".").map(String.init)
-        var current: Any = dictionary
-
-        for component in components {
-            if let dict = current as? [String: Any], let value = dict[component] {
-                current = value
+    /// Walk a pre-split dotted path.
+    ///
+    /// A path crossing a multi-valued attribute (`emails.value`) collects the
+    /// sub-attribute from every element, so the comparison then matches if any
+    /// of them does.
+    private static func navigate(_ path: [String], in value: SCIMValue) -> SCIMValue? {
+        var current = value
+        for component in path {
+            if let elements = current.arrayValue {
+                let collected = elements.compactMap { $0[component] }
+                guard !collected.isEmpty else { return nil }
+                current = .array(collected)
+            } else if let next = current[component] {
+                current = next
             } else {
                 return nil
             }
         }
-
         return current
     }
+}
 
-    /// Check if a value exists at the given path
-    private static func hasValue(atPath path: String, in dictionary: [String: Any]) -> Bool {
-        // Handle value path expressions
-        if path.contains("[") {
-            // For value paths, check if any element matches
-            guard let bracketStart = path.firstIndex(of: "["),
-                  let bracketEnd = path.firstIndex(of: "]") else {
-                return false
-            }
+// MARK: - Comparison Semantics
 
-            let arrayAttr = String(path[..<bracketStart])
-            guard let array = dictionary[arrayAttr] as? [[String: Any]], !array.isEmpty else {
-                return false
-            }
-
-            let remainingPath = path.index(after: bracketEnd) < path.endIndex
-                ? String(path[path.index(after: bracketEnd)...]).trimmingCharacters(in: CharacterSet(charactersIn: "."))
-                : nil
-
-            if let remaining = remainingPath, !remaining.isEmpty {
-                return array.contains { element in
-                    navigateToValue(path: remaining, in: element) != nil
-                }
-            }
+/// Comparison rules for SCIM filter operators.
+///
+/// Operating on `SCIMValue` rather than `Any` is what makes these correct.
+/// Under the previous `JSONSerialization`-based pipeline every JSON scalar
+/// arrived as `NSNumber`, which satisfies `as? Double` even when it holds a
+/// boolean — so `true` stringified to `"1.0"` and `active eq true` matched
+/// nothing. Here the cases are disjoint and checked exhaustively.
+enum SCIMComparison {
+    /// RFC 7644: `pr` matches when the attribute has a non-empty, non-null value.
+    static func isPresent(_ value: SCIMValue?) -> Bool {
+        switch value {
+        case .none, .null:
+            return false
+        case .string(let string):
+            return !string.isEmpty
+        case .array(let elements):
+            return !elements.isEmpty
+        case .object(let object):
+            return !object.isEmpty
+        default:
             return true
         }
-
-        let value = navigateToValue(path: path, in: dictionary)
-        if value == nil { return false }
-        if value is NSNull { return false }
-        if let arr = value as? [Any] { return !arr.isEmpty }
-        return true
     }
 
-    /// Compare a value using the specified operator
-    private static func compareValue(_ attrValue: Any?, op: SCIMFilterOperator, filterValue: String) -> Bool {
-        guard let attrValue = attrValue else {
-            return false
+    static func matches(_ value: SCIMValue?, op: SCIMFilterOperator, literal: SCIMComparisonValue) -> Bool {
+        guard let value else { return false }
+
+        // Multi-valued attributes match if any element matches.
+        if case .array(let elements) = value {
+            return elements.contains { matches($0, op: op, literal: literal) }
         }
 
-        // Handle arrays - check if any element matches
-        if let array = attrValue as? [Any] {
-            return array.contains { element in
-                compareValue(element, op: op, filterValue: filterValue)
-            }
-        }
-
-        // Handle multi-valued attributes with .value
-        if let dict = attrValue as? [String: Any], let value = dict["value"] {
-            return compareValue(value, op: op, filterValue: filterValue)
+        // A complex multi-valued entry is compared on its `value` sub-attribute.
+        if case .object(let object) = value {
+            guard let inner = object["value"] else { return false }
+            return matches(inner, op: op, literal: literal)
         }
 
         switch op {
         case .equal:
-            return isEqual(attrValue, filterValue)
+            return isEqual(value, literal)
         case .notEqual:
-            return !isEqual(attrValue, filterValue)
+            return !isEqual(value, literal)
         case .contains:
-            return stringValue(attrValue)?.lowercased().contains(filterValue.lowercased()) ?? false
+            return compareText(value, literal) { $0.contains($1) }
         case .startsWith:
-            return stringValue(attrValue)?.lowercased().hasPrefix(filterValue.lowercased()) ?? false
+            return compareText(value, literal) { $0.hasPrefix($1) }
         case .endsWith:
-            return stringValue(attrValue)?.lowercased().hasSuffix(filterValue.lowercased()) ?? false
+            return compareText(value, literal) { $0.hasSuffix($1) }
         case .greaterThan:
-            return compare(attrValue, filterValue) == .orderedDescending
+            return order(value, literal) == .orderedDescending
         case .greaterThanOrEqual:
-            let result = compare(attrValue, filterValue)
+            let result = order(value, literal)
             return result == .orderedDescending || result == .orderedSame
         case .lessThan:
-            return compare(attrValue, filterValue) == .orderedAscending
+            return order(value, literal) == .orderedAscending
         case .lessThanOrEqual:
-            let result = compare(attrValue, filterValue)
+            let result = order(value, literal)
             return result == .orderedAscending || result == .orderedSame
         case .present:
-            return true // Already handled separately
+            return isPresent(value)
         }
     }
 
-    /// Check equality (case-insensitive for strings)
-    private static func isEqual(_ attrValue: Any, _ filterValue: String) -> Bool {
-        if let s = stringValue(attrValue) {
-            return s.lowercased() == filterValue.lowercased()
-        }
-        if let b = attrValue as? Bool {
-            return String(b).lowercased() == filterValue.lowercased()
-        }
-        if let n = attrValue as? Double {
-            if let filterNum = Double(filterValue) {
-                return n == filterNum
+    // MARK: Equality
+
+    private static func isEqual(_ value: SCIMValue, _ literal: SCIMComparisonValue) -> Bool {
+        switch (value, literal) {
+        case (.null, .null):
+            return true
+        case (.null, _), (_, .null):
+            return false
+
+        case (.bool(let lhs), .bool(let rhs)):
+            return lhs == rhs
+        // Tolerate clients that quote booleans (`active eq "true"`). This is
+        // not conforming SCIM, but it is common enough — and was previously
+        // broken in both spellings — that rejecting it helps nobody.
+        case (.bool(let lhs), .string(let rhs)):
+            return Bool(rhs.lowercased()).map { $0 == lhs } ?? false
+        case (.string(let lhs), .bool(let rhs)):
+            return Bool(lhs.lowercased()).map { $0 == rhs } ?? false
+
+        case (.string(let lhs), .string(let rhs)):
+            // SCIM string attributes default to caseExact = false.
+            return lhs.caseInsensitiveCompare(rhs) == .orderedSame
+
+        default:
+            if let lhs = number(value), let rhs = number(literal) {
+                return lhs == rhs
             }
-        }
-        if let n = attrValue as? Int {
-            if let filterNum = Int(filterValue) {
-                return n == filterNum
+            // A quoted numeric literal against a numeric attribute, or vice versa.
+            if let lhs = text(value), let rhs = textLiteral(literal) {
+                return lhs.caseInsensitiveCompare(rhs) == .orderedSame
             }
+            return false
         }
-        return false
     }
 
-    /// Get string value from any type
-    private static func stringValue(_ value: Any) -> String? {
-        if let s = value as? String {
-            return s
-        }
-        if let n = value as? Double {
-            return String(n)
-        }
-        if let n = value as? Int {
-            return String(n)
-        }
-        if let b = value as? Bool {
-            return String(b)
-        }
-        return nil
-    }
+    // MARK: Ordering
 
-    /// Compare values
-    private static func compare(_ attrValue: Any, _ filterValue: String) -> ComparisonResult {
-        if let s = stringValue(attrValue) {
-            return s.compare(filterValue, options: .caseInsensitive)
-        }
-        if let n = attrValue as? Double, let fn = Double(filterValue) {
-            if n < fn { return .orderedAscending }
-            if n > fn { return .orderedDescending }
+    private static func order(_ value: SCIMValue, _ literal: SCIMComparisonValue) -> ComparisonResult {
+        if let lhs = number(value), let rhs = number(literal) {
+            if lhs < rhs { return .orderedAscending }
+            if lhs > rhs { return .orderedDescending }
             return .orderedSame
         }
-        if let n = attrValue as? Int, let fn = Int(filterValue) {
-            if n < fn { return .orderedAscending }
-            if n > fn { return .orderedDescending }
+        guard let lhs = text(value), let rhs = textLiteral(literal) else {
             return .orderedSame
         }
-        return .orderedSame
+        return lhs.compare(rhs, options: .caseInsensitive)
+    }
+
+    private static func compareText(
+        _ value: SCIMValue,
+        _ literal: SCIMComparisonValue,
+        _ test: (String, String) -> Bool
+    ) -> Bool {
+        guard let haystack = text(value), let needle = textLiteral(literal) else { return false }
+        return test(haystack.lowercased(), needle.lowercased())
+    }
+
+    // MARK: Coercion
+
+    private static func number(_ value: SCIMValue) -> Double? {
+        switch value {
+        case .int(let int): return Double(int)
+        case .double(let double): return double
+        case .string(let string): return Double(string)
+        default: return nil
+        }
+    }
+
+    private static func number(_ literal: SCIMComparisonValue) -> Double? {
+        switch literal {
+        case .int(let int): return Double(int)
+        case .double(let double): return double
+        case .string(let string): return Double(string)
+        default: return nil
+        }
+    }
+
+    private static func text(_ value: SCIMValue) -> String? {
+        switch value {
+        case .string(let string): return string
+        case .int(let int): return String(int)
+        case .double(let double): return String(double)
+        case .bool(let bool): return bool ? "true" : "false"
+        default: return nil
+        }
+    }
+
+    private static func textLiteral(_ literal: SCIMComparisonValue) -> String? {
+        switch literal {
+        case .string(let string): return string
+        case .int(let int): return String(int)
+        case .double(let double): return String(double)
+        case .bool(let bool): return bool ? "true" : "false"
+        case .null: return nil
+        }
     }
 }

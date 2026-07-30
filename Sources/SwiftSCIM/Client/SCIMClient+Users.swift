@@ -2,39 +2,39 @@ import Foundation
 
 // MARK: - User Operations
 extension SCIMClient {
-    
+
     /// Create a new user
     /// - Parameter user: The user to create
     /// - Returns: The created user with server-generated fields
     public func createUser(_ user: SCIMUser) async throws -> SCIMUser {
         return try await post(
-            path: "Users",
+            path: ["Users"],
             body: user,
             responseType: SCIMUser.self
         )
     }
-    
+
     /// Get a user by ID
     /// - Parameter id: The user ID
     /// - Returns: The user if found
     public func getUser(id: String) async throws -> SCIMUser {
         return try await get(
-            path: "Users/\(id)",
+            path: ["Users", id],
             responseType: SCIMUser.self
         )
     }
-    
+
     /// Get users with optional query parameters
     /// - Parameter queryParameters: Query parameters for filtering, sorting, and pagination
     /// - Returns: List response containing users
     public func getUsers(queryParameters: SCIMQueryParameters? = nil) async throws -> SCIMListResponse<SCIMUser> {
         return try await get(
-            path: "Users",
+            path: ["Users"],
             queryParameters: queryParameters,
             responseType: SCIMListResponse<SCIMUser>.self
         )
     }
-    
+
     /// Update a user completely (PUT)
     /// - Parameters:
     ///   - id: The user ID
@@ -42,44 +42,18 @@ extension SCIMClient {
     /// - Returns: The updated user
     public func updateUser(id: String, user: SCIMUser) async throws -> SCIMUser {
         var updatedUser = user
-        // Ensure the ID matches the path parameter
-        if updatedUser.id != id {
-            // Create a new user with the correct ID
-            updatedUser = SCIMUser(
-                id: id,
-                externalId: user.externalId,
-                meta: user.meta,
-                userName: user.userName,
-                name: user.name,
-                displayName: user.displayName,
-                nickName: user.nickName,
-                profileUrl: user.profileUrl,
-                title: user.title,
-                userType: user.userType,
-                preferredLanguage: user.preferredLanguage,
-                locale: user.locale,
-                timezone: user.timezone,
-                active: user.active,
-                password: user.password,
-                emails: user.emails,
-                phoneNumbers: user.phoneNumbers,
-                ims: user.ims,
-                photos: user.photos,
-                addresses: user.addresses,
-                groups: user.groups,
-                entitlements: user.entitlements,
-                roles: user.roles,
-                x509Certificates: user.x509Certificates
-            )
-        }
-        
+        // `id` is mutable, so aligning it with the path no longer requires
+        // re-listing all 24 initialiser arguments — a copy that silently
+        // dropped any field added later.
+        updatedUser.id = id
+
         return try await put(
-            path: "Users/\(id)",
+            path: ["Users", id],
             body: updatedUser,
             responseType: SCIMUser.self
         )
     }
-    
+
     /// Partially update a user (PATCH)
     /// - Parameters:
     ///   - id: The user ID
@@ -87,7 +61,7 @@ extension SCIMClient {
     /// - Returns: The updated user
     public func patchUser(id: String, patchRequest: SCIMPatchRequest) async throws -> SCIMUser {
         if let updated = try await patch(
-            path: "Users/\(id)",
+            path: ["Users", id],
             body: patchRequest,
             responseType: SCIMUser.self
         ) {
@@ -96,13 +70,13 @@ extension SCIMClient {
         // Server applied the patch but returned 204 No Content; fetch the current state
         return try await getUser(id: id)
     }
-    
+
     /// Delete a user
     /// - Parameter id: The user ID
     public func deleteUser(id: String) async throws {
-        try await delete(path: "Users/\(id)")
+        try await delete(path: ["Users", id])
     }
-    
+
     /// Search users with a filter
     /// - Parameter filter: The SCIM filter to apply
     /// - Returns: List response containing matching users
@@ -110,7 +84,7 @@ extension SCIMClient {
         let queryParameters = SCIMQueryParameters(filter: filter)
         return try await getUsers(queryParameters: queryParameters)
     }
-    
+
     /// Search users using the filter DSL
     /// - Parameter filterBuilder: The filter builder closure
     /// - Returns: List response containing matching users
@@ -118,7 +92,7 @@ extension SCIMClient {
         let filter = SCIMFilter(filterBuilder().stringValue)
         return try await searchUsers(filter: filter)
     }
-    
+
     /// Find users by username
     /// - Parameter userName: The username to search for
     /// - Returns: List response containing matching users
@@ -127,7 +101,7 @@ extension SCIMClient {
             SCIMFilterDSL.eq("userName", userName)
         }
     }
-    
+
     /// Find users by email
     /// - Parameter email: The email to search for
     /// - Returns: List response containing matching users
@@ -136,15 +110,18 @@ extension SCIMClient {
             SCIMFilterDSL.eq("emails.value", email)
         }
     }
-    
+
     /// Find active users
     /// - Returns: List response containing active users
     public func findActiveUsers() async throws -> SCIMListResponse<SCIMUser> {
         return try await searchUsers {
-            SCIMFilterDSL.eq("active", "true")
+            // `active` is a boolean attribute, so the literal must be unquoted.
+            // This previously emitted `active eq "true"`, which is not valid
+            // SCIM filter syntax (RFC 7644 §3.4.2.2).
+            SCIMFilterDSL.eq("active", true)
         }
     }
-    
+
     /// Get all users with pagination
     /// - Parameters:
     ///   - startIndex: The starting index (1-based)
@@ -156,5 +133,31 @@ extension SCIMClient {
             count: count
         )
         return try await getUsers(queryParameters: queryParameters)
+    }
+
+    /// Every user matching a filter, as an asynchronous sequence.
+    ///
+    /// Pages are fetched lazily as the sequence is consumed, so callers never
+    /// hold more than one page in memory and no longer have to drive
+    /// `startIndex`/`count` by hand.
+    ///
+    /// ```swift
+    /// for try await user in client.users(matching: filter) {
+    ///     try await process(user)
+    /// }
+    /// ```
+    public func users(
+        matching filter: SCIMFilter? = nil,
+        pageSize: Int = 100
+    ) -> AsyncThrowingStream<SCIMUser, any Error> {
+        paginate(pageSize: pageSize) { startIndex, count in
+            try await self.getUsers(
+                queryParameters: SCIMQueryParameters(
+                    filter: filter,
+                    startIndex: startIndex,
+                    count: count
+                )
+            )
+        }
     }
 }

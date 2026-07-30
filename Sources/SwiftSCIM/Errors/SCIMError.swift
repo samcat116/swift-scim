@@ -1,7 +1,7 @@
 import Foundation
 
 /// SCIM error response
-public struct SCIMErrorResponse: Codable, Sendable {
+public struct SCIMErrorResponse: Codable, Sendable, Hashable {
     public let schemas: [String]
     public let detail: String?
     public let status: String

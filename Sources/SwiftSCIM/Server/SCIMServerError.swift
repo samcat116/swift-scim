@@ -1,7 +1,7 @@
 import Foundation
 
 /// Server-side SCIM errors
-public enum SCIMServerError: Error, Sendable {
+public enum SCIMServerError: Error, Sendable, Hashable {
     /// Resource not found (404)
     case notFound(resourceType: String, id: String)
 
