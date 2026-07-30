@@ -1,7 +1,7 @@
 import Foundation
 
 /// HTTP methods supported by SCIM
-public enum SCIMHTTPMethod: String, Sendable {
+public enum SCIMHTTPMethod: String, Sendable, Hashable {
     case GET
     case POST
     case PUT
@@ -10,7 +10,7 @@ public enum SCIMHTTPMethod: String, Sendable {
 }
 
 /// Framework-agnostic HTTP request representation for SCIM operations
-public struct SCIMRequest: Sendable {
+public struct SCIMRequest: Sendable, Hashable {
     /// HTTP method
     public let method: SCIMHTTPMethod
 
@@ -80,7 +80,7 @@ public struct SCIMRequest: Sendable {
     /// Default JSON decoder configured for SCIM
     public static let defaultDecoder: JSONDecoder = {
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .scimISO8601
         return decoder
     }()
 }
@@ -89,7 +89,7 @@ public struct SCIMRequest: Sendable {
 
 extension SCIMRequest {
     /// Parsed path components
-    public struct ParsedPath: Sendable {
+    public struct ParsedPath: Sendable, Hashable {
         /// The resource endpoint (e.g., "Users", "Groups")
         public let endpoint: String?
 

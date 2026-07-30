@@ -1,10 +1,10 @@
 import Foundation
 
 /// SCIM User resource
-public struct SCIMUser: SCIMResource {
-    public let id: String?
+public struct SCIMUser: SCIMResource, Hashable {
+    public var id: String?
     public var externalId: String?
-    public let meta: SCIMResourceMeta?
+    public var meta: SCIMResourceMeta?
     public let schemas: [String]
     
     /// Required: Unique identifier for the User
@@ -125,7 +125,7 @@ public struct SCIMUser: SCIMResource {
 }
 
 /// Components of the user's real name
-public struct UserName: Codable, Sendable {
+public struct UserName: Codable, Sendable, Hashable {
     /// Family name of the User
     public let familyName: String?
     
@@ -162,7 +162,7 @@ public struct UserName: Codable, Sendable {
 }
 
 /// Physical mailing address for a User
-public struct UserAddress: Codable, Sendable {
+public struct UserAddress: Codable, Sendable, Hashable {
     /// Full mailing address, formatted for display
     public let formatted: String?
     
@@ -209,7 +209,7 @@ public struct UserAddress: Codable, Sendable {
 }
 
 /// Group to which the user belongs
-public struct UserGroup: Codable, Sendable {
+public struct UserGroup: Codable, Sendable, Hashable {
     /// Identifier of the User's group
     public let value: String?
     

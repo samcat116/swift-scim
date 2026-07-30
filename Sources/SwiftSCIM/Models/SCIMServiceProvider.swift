@@ -1,7 +1,7 @@
 import Foundation
 
 /// SCIM Bulk request
-public struct SCIMBulkRequest: Codable, Sendable {
+public struct SCIMBulkRequest: Codable, Sendable, Hashable {
     public let schemas: [String]
     public let Operations: [SCIMBulkOperation]
     public let failOnErrors: Int?
@@ -14,7 +14,7 @@ public struct SCIMBulkRequest: Codable, Sendable {
 }
 
 /// SCIM Bulk operation
-public struct SCIMBulkOperation: Codable, Sendable {
+public struct SCIMBulkOperation: Codable, Sendable, Hashable {
     public let method: String
     public let bulkId: String?
     public let path: String
@@ -29,7 +29,7 @@ public struct SCIMBulkOperation: Codable, Sendable {
 }
 
 /// SCIM Bulk operation data
-public enum SCIMBulkOperationData: Codable, Sendable {
+public enum SCIMBulkOperationData: Codable, Sendable, Hashable {
     case user(SCIMUser)
     case group(SCIMGroup)
     case patch(SCIMPatchRequest)
@@ -64,13 +64,13 @@ public enum SCIMBulkOperationData: Codable, Sendable {
 }
 
 /// SCIM Bulk response
-public struct SCIMBulkResponse: Codable, Sendable {
+public struct SCIMBulkResponse: Codable, Sendable, Hashable {
     public let schemas: [String]
     public let Operations: [SCIMBulkResponseOperation]
 }
 
 /// SCIM Bulk response operation
-public struct SCIMBulkResponseOperation: Codable, Sendable {
+public struct SCIMBulkResponseOperation: Codable, Sendable, Hashable {
     public let bulkId: String?
     public let method: String?
     public let location: String?
@@ -79,7 +79,7 @@ public struct SCIMBulkResponseOperation: Codable, Sendable {
 }
 
 /// SCIM Service Provider Configuration
-public struct SCIMServiceProviderConfig: Codable, Sendable {
+public struct SCIMServiceProviderConfig: Codable, Sendable, Hashable {
     public let schemas: [String]
     public let patch: SCIMFeatureConfig
     public let bulk: SCIMBulkConfig
@@ -113,7 +113,7 @@ public struct SCIMServiceProviderConfig: Codable, Sendable {
 }
 
 /// SCIM Feature configuration
-public struct SCIMFeatureConfig: Codable, Sendable {
+public struct SCIMFeatureConfig: Codable, Sendable, Hashable {
     public let supported: Bool
     
     public init(supported: Bool) {
@@ -122,7 +122,7 @@ public struct SCIMFeatureConfig: Codable, Sendable {
 }
 
 /// SCIM Bulk configuration
-public struct SCIMBulkConfig: Codable, Sendable {
+public struct SCIMBulkConfig: Codable, Sendable, Hashable {
     public let supported: Bool
     public let maxOperations: Int?
     public let maxPayloadSize: Int?
@@ -135,7 +135,7 @@ public struct SCIMBulkConfig: Codable, Sendable {
 }
 
 /// SCIM Filter configuration
-public struct SCIMFilterConfig: Codable, Sendable {
+public struct SCIMFilterConfig: Codable, Sendable, Hashable {
     public let supported: Bool
     public let maxResults: Int?
     
@@ -146,7 +146,7 @@ public struct SCIMFilterConfig: Codable, Sendable {
 }
 
 /// SCIM Authentication scheme
-public struct SCIMAuthenticationScheme: Codable, Sendable {
+public struct SCIMAuthenticationScheme: Codable, Sendable, Hashable {
     public let type: String
     public let name: String
     public let description: String?
@@ -169,11 +169,11 @@ public struct SCIMAuthenticationScheme: Codable, Sendable {
 }
 
 /// SCIM Resource Type
-public struct SCIMResourceType: SCIMResource {
+public struct SCIMResourceType: SCIMResource, Hashable {
     public let schemas: [String]
-    public let id: String?
+    public var id: String?
     public var externalId: String?
-    public let meta: SCIMResourceMeta?
+    public var meta: SCIMResourceMeta?
     public let name: String
     public let endpoint: String
     public let description: String?
@@ -203,7 +203,7 @@ public struct SCIMResourceType: SCIMResource {
 }
 
 /// SCIM Schema Extension
-public struct SCIMSchemaExtension: Codable, Sendable {
+public struct SCIMSchemaExtension: Codable, Sendable, Hashable {
     public let schema: String
     public let required: Bool
     
@@ -214,11 +214,11 @@ public struct SCIMSchemaExtension: Codable, Sendable {
 }
 
 /// SCIM Schema
-public struct SCIMSchema: SCIMResource {
+public struct SCIMSchema: SCIMResource, Hashable {
     public let schemas: [String]
-    public let id: String?
+    public var id: String?
     public var externalId: String?
-    public let meta: SCIMResourceMeta?
+    public var meta: SCIMResourceMeta?
     public let name: String
     public let description: String?
     public let attributes: [SCIMSchemaAttribute]
@@ -242,7 +242,7 @@ public struct SCIMSchema: SCIMResource {
 }
 
 /// SCIM Schema Attribute
-public struct SCIMSchemaAttribute: Codable, Sendable {
+public struct SCIMSchemaAttribute: Codable, Sendable, Hashable {
     public let name: String
     public let type: String
     public let multiValued: Bool?

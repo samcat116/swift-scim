@@ -1,10 +1,10 @@
 import Foundation
 
 /// SCIM Group resource
-public struct SCIMGroup: SCIMResource {
-    public let id: String?
+public struct SCIMGroup: SCIMResource, Hashable {
+    public var id: String?
     public var externalId: String?
-    public let meta: SCIMResourceMeta?
+    public var meta: SCIMResourceMeta?
     public let schemas: [String]
     
     /// Required: Human-readable name for the Group
@@ -30,7 +30,7 @@ public struct SCIMGroup: SCIMResource {
 }
 
 /// Member of a Group
-public struct GroupMember: Codable, Sendable {
+public struct GroupMember: Codable, Sendable, Hashable {
     /// Identifier of the member
     public let value: String?
     

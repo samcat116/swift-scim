@@ -1,7 +1,7 @@
 import Foundation
 
 /// Query parameters for server-side SCIM operations
-public struct SCIMServerQuery: Sendable {
+public struct SCIMServerQuery: Sendable, Hashable {
     /// Raw filter string (unparsed)
     public let filterString: String?
 
@@ -27,7 +27,7 @@ public struct SCIMServerQuery: Sendable {
     public let count: Int
 
     /// Sort order options
-    public enum SortOrder: String, Sendable {
+    public enum SortOrder: String, Sendable, Hashable {
         case ascending
         case descending
     }
@@ -61,7 +61,7 @@ public struct SCIMServerQuery: Sendable {
         from parameters: [String: String],
         maxResults: Int = 1000,
         defaultCount: Int = 100
-    ) throws {
+    ) throws(SCIMServerError) {
         self.filterString = parameters["filter"]
 
         // Parse filter if present

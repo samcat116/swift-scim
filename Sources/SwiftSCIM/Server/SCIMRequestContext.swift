@@ -1,7 +1,7 @@
 import Foundation
 
 /// Authentication context containing identity information
-public struct SCIMAuthContext: Sendable {
+public struct SCIMAuthContext: Sendable, Hashable {
     /// The authenticated principal (user/service identity)
     public let principal: String
 
@@ -26,7 +26,7 @@ public struct SCIMAuthContext: Sendable {
 }
 
 /// Context passed to handlers for each request
-public struct SCIMRequestContext: Sendable {
+public struct SCIMRequestContext: Sendable, Hashable {
     /// Authentication context
     public let auth: SCIMAuthContext
 

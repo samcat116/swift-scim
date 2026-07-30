@@ -1,7 +1,7 @@
 import Foundation
 
 /// SCIM PATCH request
-public struct SCIMPatchRequest: Codable, Sendable {
+public struct SCIMPatchRequest: Codable, Sendable, Hashable {
     public let schemas: [String]
     public let Operations: [SCIMPatchOperation]
     
@@ -12,7 +12,7 @@ public struct SCIMPatchRequest: Codable, Sendable {
 }
 
 /// SCIM PATCH operation
-public struct SCIMPatchOperation: Codable, Sendable {
+public struct SCIMPatchOperation: Codable, Sendable, Hashable {
     public let op: SCIMPatchOperationType
     public let path: String?
     public let value: SCIMPatchValue?
@@ -29,14 +29,14 @@ public struct SCIMPatchOperation: Codable, Sendable {
 }
 
 /// SCIM PATCH operation types
-public enum SCIMPatchOperationType: String, Codable, Sendable {
+public enum SCIMPatchOperationType: String, Codable, Sendable, Hashable {
     case add
     case remove
     case replace
 }
 
 /// SCIM PATCH value - can be any JSON value
-public enum SCIMPatchValue: Codable, Sendable {
+public enum SCIMPatchValue: Codable, Sendable, Hashable {
     case string(String)
     case number(Double)
     case boolean(Bool)

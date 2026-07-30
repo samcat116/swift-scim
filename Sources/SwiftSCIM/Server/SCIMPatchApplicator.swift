@@ -24,169 +24,161 @@ public struct SCIMPatchApplicator {
     ///   - operations: The operations to apply
     ///   - resource: The resource to modify
     /// - Returns: The modified resource
-    /// - Throws: `SCIMServerError` if any operation fails
-    public static func apply<R: SCIMResource>(_ operations: [SCIMPatchOperation], to resource: R) throws -> R {
-        // Encode resource to dictionary
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(resource)
-
-        guard var dictionary = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw SCIMServerError.internalError(detail: "Failed to serialize resource")
-        }
-
-        // Apply each operation
+    /// - Throws: `SCIMServerError` if any operation fails. An operation that
+    ///   leaves the resource unrepresentable — removing a required attribute,
+    ///   say — surfaces as `badRequest`, not as an internal error.
+    public static func apply<R: SCIMResource>(
+        _ operations: [SCIMPatchOperation],
+        to resource: R
+    ) throws(SCIMServerError) -> R {
+        var value = try SCIMValue(encoding: resource)
         for operation in operations {
-            try applyOperation(operation, to: &dictionary)
+            try applyOperation(operation, to: &value)
         }
-
-        // Decode back to resource type
-        let modifiedData = try JSONSerialization.data(withJSONObject: dictionary)
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode(R.self, from: modifiedData)
+        return try value.decode(as: R.self)
     }
 
-    /// Apply a single operation to a dictionary
-    private static func applyOperation(_ operation: SCIMPatchOperation, to dictionary: inout [String: Any]) throws {
+    /// Apply PATCH operations to an already-converted resource representation.
+    public static func apply(
+        _ operations: [SCIMPatchOperation],
+        to value: SCIMValue
+    ) throws(SCIMServerError) -> SCIMValue {
+        var result = value
+        for operation in operations {
+            try applyOperation(operation, to: &result)
+        }
+        return result
+    }
+
+    private static func applyOperation(
+        _ operation: SCIMPatchOperation,
+        to value: inout SCIMValue
+    ) throws(SCIMServerError) {
         switch operation.op {
         case .add:
-            try applyAdd(path: operation.path, value: operation.value, to: &dictionary)
+            try applyAdd(path: operation.path, value: operation.value, to: &value)
         case .remove:
-            try applyRemove(path: operation.path, from: &dictionary)
+            try applyRemove(path: operation.path, from: &value)
         case .replace:
-            try applyReplace(path: operation.path, value: operation.value, to: &dictionary)
+            try applyReplace(path: operation.path, value: operation.value, to: &value)
         }
     }
 
     // MARK: - Add Operation
 
-    private static func applyAdd(path: String?, value: SCIMPatchValue?, to dictionary: inout [String: Any]) throws {
-        guard let value = value else {
-            throw SCIMServerError.badRequest(detail: "Add operation requires a value", scimType: .invalidValue)
+    private static func applyAdd(
+        path: String?,
+        value: SCIMPatchValue?,
+        to target: inout SCIMValue
+    ) throws(SCIMServerError) {
+        guard let value else {
+            throw .badRequest(detail: "Add operation requires a value", scimType: .invalidValue)
+        }
+        let newValue = value.scimValue
+
+        guard let path, !path.isEmpty else {
+            // No path: merge the supplied object into the resource.
+            guard let object = newValue.objectValue else {
+                throw .badRequest(
+                    detail: "Add operation without a path requires an object value",
+                    scimType: .invalidValue
+                )
+            }
+            var merged = target.objectValue ?? [:]
+            for (key, element) in object {
+                if let existing = merged[key]?.arrayValue, let addition = element.arrayValue {
+                    merged[key] = .array(existing + addition)
+                } else {
+                    merged[key] = element
+                }
+            }
+            target = .object(merged)
+            return
         }
 
-        let jsonValue = value.toJSON()
+        let parsed = try SCIMPathParser.parse(path)
 
-        if let path = path, !path.isEmpty {
-            // Add at specific path
-            let parsedPath = try SCIMPathParser.parse(path)
-
-            if let existing = parsedPath.navigate(in: dictionary) {
-                // If target is array, append
-                if var existingArray = existing as? [Any] {
-                    if let newArray = jsonValue as? [Any] {
-                        existingArray.append(contentsOf: newArray)
-                    } else {
-                        existingArray.append(jsonValue)
-                    }
-                    try parsedPath.setValue(existingArray, in: &dictionary)
-                } else {
-                    // Replace existing value
-                    try parsedPath.setValue(jsonValue, in: &dictionary)
-                }
-            } else {
-                // Create new value at path
-                try parsedPath.setValue(jsonValue, in: &dictionary)
-            }
+        // Appending to a multi-valued attribute is the common case; anything
+        // else replaces.
+        if let existing = parsed.navigate(in: target)?.arrayValue {
+            let appended = existing + (newValue.arrayValue ?? [newValue])
+            try parsed.setValue(.array(appended), in: &target)
         } else {
-            // No path - merge object into resource
-            guard let objectValue = jsonValue as? [String: Any] else {
-                throw SCIMServerError.badRequest(detail: "Add operation without path requires an object value", scimType: .invalidValue)
-            }
-            for (key, val) in objectValue {
-                if let existingArray = dictionary[key] as? [Any], let newArray = val as? [Any] {
-                    dictionary[key] = existingArray + newArray
-                } else {
-                    dictionary[key] = val
-                }
-            }
+            try parsed.setValue(newValue, in: &target)
         }
     }
 
     // MARK: - Remove Operation
 
-    private static func applyRemove(path: String?, from dictionary: inout [String: Any]) throws {
-        guard let path = path, !path.isEmpty else {
-            throw SCIMServerError.noTarget(detail: "Remove operation requires a path")
+    private static func applyRemove(path: String?, from target: inout SCIMValue) throws(SCIMServerError) {
+        guard let path, !path.isEmpty else {
+            throw .noTarget(detail: "Remove operation requires a path")
         }
-
-        let parsedPath = try SCIMPathParser.parse(path)
-        try parsedPath.removeValue(from: &dictionary)
+        let parsed = try SCIMPathParser.parse(path)
+        try parsed.removeValue(from: &target)
     }
 
     // MARK: - Replace Operation
 
-    private static func applyReplace(path: String?, value: SCIMPatchValue?, to dictionary: inout [String: Any]) throws {
-        guard let value = value else {
-            throw SCIMServerError.badRequest(detail: "Replace operation requires a value", scimType: .invalidValue)
+    private static func applyReplace(
+        path: String?,
+        value: SCIMPatchValue?,
+        to target: inout SCIMValue
+    ) throws(SCIMServerError) {
+        guard let value else {
+            throw .badRequest(detail: "Replace operation requires a value", scimType: .invalidValue)
+        }
+        let newValue = value.scimValue
+
+        guard let path, !path.isEmpty else {
+            guard let object = newValue.objectValue else {
+                throw .badRequest(
+                    detail: "Replace operation without a path requires an object value",
+                    scimType: .invalidValue
+                )
+            }
+            var merged = target.objectValue ?? [:]
+            merged.merge(object) { _, new in new }
+            target = .object(merged)
+            return
         }
 
-        let jsonValue = value.toJSON()
-
-        if let path = path, !path.isEmpty {
-            // Replace at specific path
-            let parsedPath = try SCIMPathParser.parse(path)
-
-            // Verify target exists (optional per spec, but good practice)
-            if parsedPath.navigate(in: dictionary) == nil {
-                // For replace, we can create if not exists (some implementations do this)
-                // Or throw noTarget - following strict interpretation
-                // We'll be lenient and create it
-            }
-
-            try parsedPath.setValue(jsonValue, in: &dictionary)
-        } else {
-            // No path - replace entire resource (merge)
-            guard let objectValue = jsonValue as? [String: Any] else {
-                throw SCIMServerError.badRequest(detail: "Replace operation without path requires an object value", scimType: .invalidValue)
-            }
-            for (key, val) in objectValue {
-                dictionary[key] = val
-            }
-        }
+        let parsed = try SCIMPathParser.parse(path)
+        try parsed.setValue(newValue, in: &target)
     }
 }
 
-// MARK: - SCIMPatchValue JSON Conversion
+// MARK: - SCIMPatchValue Bridging
 
 extension SCIMPatchValue {
-    /// Convert to a JSON-compatible value
-    func toJSON() -> Any {
+    /// The equivalent `SCIMValue`.
+    public var scimValue: SCIMValue {
         switch self {
-        case .string(let s):
-            return s
-        case .number(let n):
-            return n
-        case .boolean(let b):
-            return b
-        case .null:
-            return NSNull()
-        case .array(let arr):
-            return arr.map { $0.toJSON() }
-        case .object(let obj):
-            return obj.mapValues { $0.toJSON() }
+        case .string(let value): return .string(value)
+        case .number(let value):
+            // Preserve integrality: SCIM integer attributes must not be
+            // written back out as `3.0`.
+            if let int = Int(exactly: value.rounded()), Double(int) == value {
+                return .int(int)
+            }
+            return .double(value)
+        case .boolean(let value): return .bool(value)
+        case .null: return .null
+        case .array(let values): return .array(values.map(\.scimValue))
+        case .object(let values): return .object(values.mapValues(\.scimValue))
         }
     }
 
-    /// Create from a JSON-compatible value
-    static func fromJSON(_ value: Any) -> SCIMPatchValue {
-        if value is NSNull {
-            return .null
-        } else if let s = value as? String {
-            return .string(s)
-        } else if let n = value as? Double {
-            return .number(n)
-        } else if let n = value as? Int {
-            return .number(Double(n))
-        } else if let b = value as? Bool {
-            return .boolean(b)
-        } else if let arr = value as? [Any] {
-            return .array(arr.map { fromJSON($0) })
-        } else if let obj = value as? [String: Any] {
-            return .object(obj.mapValues { fromJSON($0) })
-        } else {
-            return .null
+    /// Create from a `SCIMValue`.
+    public init(_ value: SCIMValue) {
+        switch value {
+        case .null: self = .null
+        case .bool(let bool): self = .boolean(bool)
+        case .int(let int): self = .number(Double(int))
+        case .double(let double): self = .number(double)
+        case .string(let string): self = .string(string)
+        case .array(let values): self = .array(values.map(SCIMPatchValue.init))
+        case .object(let values): self = .object(values.mapValues(SCIMPatchValue.init))
         }
     }
 }

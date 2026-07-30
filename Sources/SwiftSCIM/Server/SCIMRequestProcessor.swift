@@ -68,11 +68,11 @@ public actor SCIMRequestProcessor {
         self.authenticator = authenticator
 
         self.encoder = JSONEncoder()
-        self.encoder.dateEncodingStrategy = .iso8601
+        self.encoder.dateEncodingStrategy = .scimISO8601
         self.encoder.outputFormatting = [.sortedKeys]
 
         self.decoder = JSONDecoder()
-        self.decoder.dateDecodingStrategy = .iso8601
+        self.decoder.dateDecodingStrategy = .scimISO8601
     }
 
     /// Register a resource handler

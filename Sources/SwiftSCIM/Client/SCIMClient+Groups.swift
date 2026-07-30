@@ -8,7 +8,7 @@ extension SCIMClient {
     /// - Returns: The created group with server-generated fields
     public func createGroup(_ group: SCIMGroup) async throws -> SCIMGroup {
         return try await post(
-            path: "Groups",
+            path: ["Groups"],
             body: group,
             responseType: SCIMGroup.self
         )
@@ -19,7 +19,7 @@ extension SCIMClient {
     /// - Returns: The group if found
     public func getGroup(id: String) async throws -> SCIMGroup {
         return try await get(
-            path: "Groups/\(id)",
+            path: ["Groups", id],
             responseType: SCIMGroup.self
         )
     }
@@ -29,7 +29,7 @@ extension SCIMClient {
     /// - Returns: List response containing groups
     public func getGroups(queryParameters: SCIMQueryParameters? = nil) async throws -> SCIMListResponse<SCIMGroup> {
         return try await get(
-            path: "Groups",
+            path: ["Groups"],
             queryParameters: queryParameters,
             responseType: SCIMListResponse<SCIMGroup>.self
         )
@@ -43,19 +43,10 @@ extension SCIMClient {
     public func updateGroup(id: String, group: SCIMGroup) async throws -> SCIMGroup {
         var updatedGroup = group
         // Ensure the ID matches the path parameter
-        if updatedGroup.id != id {
-            // Create a new group with the correct ID
-            updatedGroup = SCIMGroup(
-                id: id,
-                externalId: group.externalId,
-                meta: group.meta,
-                displayName: group.displayName,
-                members: group.members
-            )
-        }
-        
+        updatedGroup.id = id
+
         return try await put(
-            path: "Groups/\(id)",
+            path: ["Groups", id],
             body: updatedGroup,
             responseType: SCIMGroup.self
         )
@@ -68,7 +59,7 @@ extension SCIMClient {
     /// - Returns: The updated group
     public func patchGroup(id: String, patchRequest: SCIMPatchRequest) async throws -> SCIMGroup {
         if let updated = try await patch(
-            path: "Groups/\(id)",
+            path: ["Groups", id],
             body: patchRequest,
             responseType: SCIMGroup.self
         ) {
@@ -81,7 +72,7 @@ extension SCIMClient {
     /// Delete a group
     /// - Parameter id: The group ID
     public func deleteGroup(id: String) async throws {
-        try await delete(path: "Groups/\(id)")
+        try await delete(path: ["Groups", id])
     }
     
     /// Search groups with a filter
@@ -162,10 +153,32 @@ extension SCIMClient {
     ///   - userId: The user ID to remove
     /// - Returns: The updated group
     public func removeUserFromGroup(groupId: String, userId: String) async throws -> SCIMGroup {
+        // Built through the expression tree so the id is escaped. Interpolating
+        // it straight into the path string let a value containing a quote
+        // rewrite the selection filter.
+        let selection = SCIMFilterDSL.eq("value", userId).stringValue
         let patchRequest = SCIMPatchRequest(
-            operation: .remove(path: "members[value eq \"\(userId)\"]")
+            operation: .remove(path: "members[\(selection)]")
         )
-        
+
         return try await patchGroup(id: groupId, patchRequest: patchRequest)
+    }
+
+    /// Every group matching a filter, as an asynchronous sequence.
+    ///
+    /// Pages are fetched lazily as the sequence is consumed.
+    public func groups(
+        matching filter: SCIMFilter? = nil,
+        pageSize: Int = 100
+    ) -> AsyncThrowingStream<SCIMGroup, any Error> {
+        paginate(pageSize: pageSize) { startIndex, count in
+            try await self.getGroups(
+                queryParameters: SCIMQueryParameters(
+                    filter: filter,
+                    startIndex: startIndex,
+                    count: count
+                )
+            )
+        }
     }
 }

@@ -11,190 +11,167 @@ import Foundation
 /// Example:
 /// ```swift
 /// // Include only specific attributes
-/// let projected = try SCIMAttributeProjector.project(
-///     user,
-///     attributes: ["userName", "name.familyName", "emails"]
+/// let projected = try SCIMAttributeProjector.include(
+///     attributes: ["userName", "name.familyName", "emails"],
+///     in: user
 /// )
 ///
 /// // Exclude specific attributes
-/// let projected = try SCIMAttributeProjector.project(
-///     user,
-///     excludedAttributes: ["password", "phoneNumbers"]
+/// let projected = try SCIMAttributeProjector.exclude(
+///     attributes: ["password", "phoneNumbers"],
+///     from: user
 /// )
 /// ```
+///
+/// Projection produces a `SCIMValue` rather than a concrete resource type. A
+/// projected resource is a *partial* representation and generally will not
+/// satisfy its own Swift type — `SCIMUser.userName` is non-optional, so
+/// `attributes=displayName` cannot round-trip through `SCIMUser`. Returning the
+/// JSON representation is what makes the feature usable; encode it directly
+/// into the response body.
 public struct SCIMAttributeProjector {
-    /// Project a resource to include only specified attributes
-    /// - Parameters:
-    ///   - resource: The resource to project
-    ///   - attributes: Attributes to include (supports dot notation)
-    /// - Returns: The projected resource
-    public static func include<R: SCIMResource>(attributes: [String], in resource: R) throws -> R {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(resource)
-
-        guard let dictionary = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw SCIMServerError.internalError(detail: "Failed to serialize resource")
-        }
-
-        // Always include required SCIM attributes
-        let requiredAttributes = ["schemas", "id", "meta"]
-
-        let projected = projectInclude(dictionary: dictionary, attributes: attributes, requiredAttributes: requiredAttributes)
-
-        let modifiedData = try JSONSerialization.data(withJSONObject: projected)
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode(R.self, from: modifiedData)
+    /// Project a resource down to the requested attributes.
+    public static func include<R: SCIMResource>(
+        attributes: [String],
+        in resource: R
+    ) throws(SCIMServerError) -> SCIMValue {
+        include(attributes: attributes, in: try SCIMValue(encoding: resource))
     }
 
-    /// Project a resource to exclude specified attributes
-    /// - Parameters:
-    ///   - resource: The resource to project
-    ///   - excludedAttributes: Attributes to exclude (supports dot notation)
-    /// - Returns: The projected resource
-    public static func exclude<R: SCIMResource>(attributes excludedAttributes: [String], from resource: R) throws -> R {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(resource)
+    /// Project a resource representation down to the requested attributes.
+    public static func include(attributes: [String], in value: SCIMValue) -> SCIMValue {
+        guard let object = value.objectValue else { return value }
 
-        guard let dictionary = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw SCIMServerError.internalError(detail: "Failed to serialize resource")
+        // `schemas`, `id`, and `meta` are always returned (RFC 7643 §7,
+        // "returned: always").
+        var result: [String: SCIMValue] = [:]
+        for key in Self.alwaysReturned {
+            if let existing = object[key] { result[key] = existing }
         }
 
-        // Never exclude required SCIM attributes
-        let protectedAttributes = ["schemas", "id"]
+        for (root, subPaths) in Self.group(attributes) {
+            guard let existing = object[root] else { continue }
+            result[root] = subPaths.isEmpty ? existing : project(existing, keeping: subPaths)
+        }
 
-        let projected = projectExclude(dictionary: dictionary, excludedAttributes: excludedAttributes, protectedAttributes: protectedAttributes)
+        return .object(result)
+    }
 
-        let modifiedData = try JSONSerialization.data(withJSONObject: projected)
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode(R.self, from: modifiedData)
+    /// Remove the given attributes from a resource.
+    public static func exclude<R: SCIMResource>(
+        attributes excludedAttributes: [String],
+        from resource: R
+    ) throws(SCIMServerError) -> SCIMValue {
+        exclude(attributes: excludedAttributes, from: try SCIMValue(encoding: resource))
+    }
+
+    /// Remove the given attributes from a resource representation.
+    public static func exclude(attributes excludedAttributes: [String], from value: SCIMValue) -> SCIMValue {
+        guard var object = value.objectValue else { return value }
+
+        for attribute in excludedAttributes {
+            let components = attribute.split(separator: ".").map(String.init)
+            guard let root = components.first, !Self.neverExcluded.contains(root) else { continue }
+
+            if components.count == 1 {
+                object.removeValue(forKey: root)
+            } else if let child = object[root] {
+                object[root] = remove(Array(components.dropFirst()), from: child)
+            }
+        }
+
+        return .object(object)
     }
 
     /// Apply projection based on query parameters
     /// - Parameters:
     ///   - resource: The resource to project
     ///   - query: Server query with attributes/excludedAttributes
-    /// - Returns: The projected resource
-    public static func project<R: SCIMResource>(_ resource: R, using query: SCIMServerQuery) throws -> R {
+    /// - Returns: The projected representation
+    public static func project<R: SCIMResource>(
+        _ resource: R,
+        using query: SCIMServerQuery
+    ) throws(SCIMServerError) -> SCIMValue {
+        try project(SCIMValue(encoding: resource), using: query)
+    }
+
+    /// Apply projection based on query parameters.
+    public static func project(_ value: SCIMValue, using query: SCIMServerQuery) -> SCIMValue {
         if let attributes = query.attributes, !attributes.isEmpty {
-            return try include(attributes: attributes, in: resource)
-        } else if let excludedAttributes = query.excludedAttributes, !excludedAttributes.isEmpty {
-            return try exclude(attributes: excludedAttributes, from: resource)
+            return include(attributes: attributes, in: value)
         }
-        return resource
+        if let excluded = query.excludedAttributes, !excluded.isEmpty {
+            return exclude(attributes: excluded, from: value)
+        }
+        return value
     }
 
     // MARK: - Private Helpers
 
-    private static func projectInclude(dictionary: [String: Any], attributes: [String], requiredAttributes: [String]) -> [String: Any] {
-        var result: [String: Any] = [:]
+    private static let alwaysReturned = ["schemas", "id", "meta"]
+    private static let neverExcluded: Set<String> = ["schemas", "id"]
 
-        // Parse attributes into a set of top-level keys and nested paths
-        var topLevelAttrs = Set<String>()
-        var nestedPaths: [String: Set<String>] = [:]
-
-        for attr in attributes {
-            let components = attr.split(separator: ".").map(String.init)
-            if components.count == 1 {
-                topLevelAttrs.insert(components[0])
-            } else {
-                let topLevel = components[0]
-                let remaining = components.dropFirst().joined(separator: ".")
-                if nestedPaths[topLevel] == nil {
-                    nestedPaths[topLevel] = []
-                }
-                nestedPaths[topLevel]?.insert(remaining)
+    /// Group `["name.familyName", "name.givenName", "emails"]` into
+    /// `["name": [["familyName"], ["givenName"]], "emails": []]`.
+    private static func group(_ attributes: [String]) -> [String: [[String]]] {
+        var grouped: [String: [[String]]] = [:]
+        for attribute in attributes {
+            let components = attribute.split(separator: ".").map(String.init)
+            guard let root = components.first else { continue }
+            let tail = Array(components.dropFirst())
+            if tail.isEmpty {
+                // A bare root selects the whole attribute, overriding any
+                // narrower sub-attribute selections for it.
+                grouped[root] = []
+            } else if grouped[root] == nil {
+                grouped[root] = [tail]
+            } else if grouped[root]?.isEmpty == false {
+                grouped[root]?.append(tail)
             }
         }
-
-        // Always include required attributes
-        for attr in requiredAttributes {
-            if let value = dictionary[attr] {
-                result[attr] = value
-            }
-        }
-
-        // Include requested top-level attributes
-        for attr in topLevelAttrs {
-            if let value = dictionary[attr] {
-                result[attr] = value
-            }
-        }
-
-        // Handle nested paths
-        for (topLevel, subPaths) in nestedPaths {
-            if let value = dictionary[topLevel] as? [String: Any] {
-                let projected = projectNestedInclude(dictionary: value, paths: Array(subPaths))
-                result[topLevel] = projected
-            }
-        }
-
-        return result
+        return grouped
     }
 
-    private static func projectNestedInclude(dictionary: [String: Any], paths: [String]) -> [String: Any] {
-        var result: [String: Any] = [:]
+    /// Keep only the listed sub-paths within a value, descending into arrays.
+    private static func project(_ value: SCIMValue, keeping paths: [[String]]) -> SCIMValue {
+        if let elements = value.arrayValue {
+            return .array(elements.map { project($0, keeping: paths) })
+        }
 
+        guard let object = value.objectValue else { return value }
+
+        var result: [String: SCIMValue] = [:]
         for path in paths {
-            let components = path.split(separator: ".").map(String.init)
-            if components.count == 1 {
-                if let value = dictionary[components[0]] {
-                    result[components[0]] = value
-                }
+            guard let head = path.first, let child = object[head] else { continue }
+            let tail = Array(path.dropFirst())
+
+            if tail.isEmpty {
+                result[head] = child
             } else {
-                let topLevel = components[0]
-                if let nested = dictionary[topLevel] as? [String: Any] {
-                    let remaining = components.dropFirst().joined(separator: ".")
-                    let projected = projectNestedInclude(dictionary: nested, paths: [remaining])
-                    if result[topLevel] == nil {
-                        result[topLevel] = projected
-                    } else if var existing = result[topLevel] as? [String: Any] {
-                        existing.merge(projected) { _, new in new }
-                        result[topLevel] = existing
-                    }
+                let projected = project(child, keeping: [tail])
+                if let existing = result[head]?.objectValue, let addition = projected.objectValue {
+                    result[head] = .object(existing.merging(addition) { _, new in new })
+                } else {
+                    result[head] = projected
                 }
             }
         }
-
-        return result
+        return .object(result)
     }
 
-    private static func projectExclude(dictionary: [String: Any], excludedAttributes: [String], protectedAttributes: [String]) -> [String: Any] {
-        var result = dictionary
-
-        for attr in excludedAttributes {
-            // Don't exclude protected attributes
-            if protectedAttributes.contains(attr.split(separator: ".").first.map(String.init) ?? attr) {
-                continue
-            }
-
-            let components = attr.split(separator: ".").map(String.init)
-
-            if components.count == 1 {
-                result.removeValue(forKey: attr)
-            } else {
-                // Navigate and remove nested attribute
-                removeNestedAttribute(path: components, from: &result)
-            }
+    /// Remove a nested path from a value, descending into arrays.
+    private static func remove(_ path: [String], from value: SCIMValue) -> SCIMValue {
+        if let elements = value.arrayValue {
+            return .array(elements.map { remove(path, from: $0) })
         }
 
-        return result
-    }
-
-    private static func removeNestedAttribute(path: [String], from dictionary: inout [String: Any]) {
-        guard !path.isEmpty else { return }
+        guard var object = value.objectValue, let head = path.first else { return value }
 
         if path.count == 1 {
-            dictionary.removeValue(forKey: path[0])
-        } else {
-            let key = path[0]
-            if var nested = dictionary[key] as? [String: Any] {
-                removeNestedAttribute(path: Array(path.dropFirst()), from: &nested)
-                dictionary[key] = nested
-            }
+            object.removeValue(forKey: head)
+        } else if let child = object[head] {
+            object[head] = remove(Array(path.dropFirst()), from: child)
         }
+        return .object(object)
     }
 }
