@@ -117,12 +117,17 @@ public struct SCIMAttributeProjector {
             return names.isEmpty ? nil : names
         }
         let schemas = (object["schemas"]?.arrayValue ?? []).compactMap(\.stringValue)
+        // An extension without values has no object either. The core schema is the one
+        // that says so, or else the one that comes first.
+        let withoutObject = schemas.filter { key($0, in: object) == nil }
+        let core = withoutObject.first { $0.lowercased().contains(":schemas:core:") } ?? withoutObject.first
         for schema in schemas {
             guard let range = attribute.range(of: schema, options: [.caseInsensitive, .anchored]) else { continue }
             let extensionKey = key(schema, in: object).map { [$0] } ?? []
             let rest = attribute[range.upperBound...]
+            guard rest.isEmpty || rest.first == ":" else { continue }
+            if extensionKey.isEmpty, schema != core { return nil }
             if rest.isEmpty { return extensionKey.isEmpty ? nil : extensionKey }
-            guard rest.first == ":" else { continue }
             return extensionKey + names(in: rest.dropFirst())
         }
         return nil

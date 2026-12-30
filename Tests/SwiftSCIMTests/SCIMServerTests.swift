@@ -239,6 +239,22 @@ import Foundation
         #expect(SCIMAttributeProjector.exclude(attributes: ["username", "ID"], from: value)["id"] != nil)
     }
 
+    @Test(arguments: [
+        ["urn:ietf:params:scim:schemas:core:2.0:User", enterprise],
+        [enterprise, "urn:ietf:params:scim:schemas:core:2.0:User"],
+    ])
+    func anExtensionWithoutValuesDoesNotNameCoreAttributes(schemas: [String]) {
+        let value = SCIMValue.object([
+            "schemas": .array(schemas.map { .string($0) }), "id": .string("1"), "displayName": .string("John"),
+        ])
+        let attribute = "\(Self.enterprise):displayName"
+        #expect(SCIMAttributeProjector.include(attributes: [attribute], in: value)["displayName"] == nil)
+        #expect(SCIMAttributeProjector.exclude(attributes: [attribute], from: value)["displayName"] != nil)
+        let core = "urn:ietf:params:scim:schemas:core:2.0:User:displayName"
+        #expect(SCIMAttributeProjector.include(attributes: [core], in: value)["displayName"] != nil)
+        #expect(SCIMAttributeProjector.exclude(attributes: [core], from: value)["displayName"] == nil)
+    }
+
     @Test func namesCanStartWithTheirSchema() {
         #expect(included("urn:ietf:params:scim:schemas:core:2.0:User:name.givenName") == [
             "name": .object(["givenName": .string("John")])
