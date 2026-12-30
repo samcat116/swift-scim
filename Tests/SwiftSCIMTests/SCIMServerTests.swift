@@ -56,6 +56,38 @@ import Foundation
 // MARK: - Patch application
 
 @Suite struct PatchApplicatorTests {
+    /// RFC 7644 section 3.5.2: only one value can be the primary one.
+    @Test("A value that becomes primary takes over from the one that was", arguments: [
+        SCIMPatchOperation(
+            op: .add, path: "emails",
+            value: .array([.object(["value": .string("b@x.com"), "primary": .boolean(true)])])),
+        SCIMPatchOperation(
+            op: .add, path: nil,
+            value: .object([
+                "emails": .array([.object(["value": .string("b@x.com"), "primary": .boolean(true)])])
+            ])),
+        SCIMPatchOperation(op: .replace, path: "emails[type eq \"home\"].primary", value: .boolean(true)),
+    ])
+    func newPrimary(operation: SCIMPatchOperation) throws {
+        let user = SCIMUser(userName: "jdoe", emails: [
+            SCIMMultiValuedAttribute(value: "a@x.com", type: "work", primary: true),
+            SCIMMultiValuedAttribute(value: "h@x.com", type: "home"),
+        ])
+        let emails = try #require(try SCIMPatchApplicator.apply([operation], to: user).emails)
+        #expect(emails.first { $0.value == "a@x.com" }?.primary == false)
+        #expect(emails.filter { $0.primary == true }.map(\.value) == [operation.op == .add ? "b@x.com" : "h@x.com"])
+    }
+
+    @Test("A value that isn't primary leaves the primary one alone")
+    func otherValue() throws {
+        let user = SCIMUser(userName: "jdoe", emails: [
+            SCIMMultiValuedAttribute(value: "a@x.com", type: "work", primary: true)
+        ])
+        let addition = SCIMPatchOperation(
+            op: .add, path: "emails", value: .array([.object(["value": .string("b@x.com")])]))
+        #expect(try SCIMPatchApplicator.apply([addition], to: user).emails?.map(\.primary) == [true, nil])
+    }
+
     private let user = SCIMUser(
         id: "1",
         userName: "jdoe",

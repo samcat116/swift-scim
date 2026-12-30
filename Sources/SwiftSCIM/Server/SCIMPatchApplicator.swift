@@ -54,14 +54,39 @@ public struct SCIMPatchApplicator {
         _ operation: SCIMPatchOperation,
         to value: inout SCIMValue
     ) throws(SCIMServerError) {
+        let previous = value
         switch operation.op {
         case .add:
             try applyAdd(path: operation.path, value: operation.value, to: &value)
         case .remove:
             try applyRemove(path: operation.path, from: &value)
+            return
         case .replace:
             try applyReplace(path: operation.path, value: operation.value, to: &value)
         }
+        demoteFormerPrimaries(in: &value, comparedTo: previous)
+    }
+
+    /// A value that becomes the primary one takes over from the one that was
+    /// (RFC 7644 Section 3.5.2).
+    private static func demoteFormerPrimaries(in value: inout SCIMValue, comparedTo previous: SCIMValue) {
+        guard var attributes = value.objectValue else { return }
+        for (name, attribute) in attributes {
+            guard let elements = attribute.arrayValue,
+                let before = previous[name]?.arrayValue
+            else { continue }
+            let primaries = elements.indices.filter { elements[$0]["primary"] == .bool(true) }
+            let former = primaries.filter { before.indices.contains($0) && before[$0]["primary"] == .bool(true) }
+            guard !former.isEmpty, former.count < primaries.count else { continue }
+            var changed = elements
+            for index in former {
+                guard var element = changed[index].objectValue else { continue }
+                element["primary"] = .bool(false)
+                changed[index] = .object(element)
+            }
+            attributes[name] = .array(changed)
+        }
+        value = .object(attributes)
     }
 
     // MARK: - Add Operation
