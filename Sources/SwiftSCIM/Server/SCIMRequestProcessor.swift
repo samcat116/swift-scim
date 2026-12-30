@@ -120,10 +120,13 @@ public actor SCIMRequestProcessor {
         if let endpoint = parsedPath.endpoint {
             switch endpoint {
             case "ServiceProviderConfig":
+                try requireDiscoveryRead(request)
                 return try handleServiceProviderConfig()
             case "ResourceTypes":
+                try requireDiscoveryRead(request)
                 return try handleResourceTypes(id: parsedPath.resourceId)
             case "Schemas":
+                try requireDiscoveryRead(request)
                 return try handleSchemas(id: parsedPath.resourceId)
             case "Bulk":
                 return try await handleBulk(request: request, context: context)
@@ -149,8 +152,11 @@ public actor SCIMRequestProcessor {
 
         // Handle search
         if parsedPath.isSearch {
+            guard request.method == .POST else {
+                throw SCIMServerError.methodNotAllowed(allowed: [.POST])
+            }
             let query = try SCIMServerQuery(
-                from: request.queryParameters,
+                from: request.decodeBody(as: SCIMSearchRequest.self),
                 maxResults: configuration.maxResults,
                 defaultCount: configuration.defaultPageSize
             )
@@ -173,6 +179,9 @@ public actor SCIMRequestProcessor {
             }
 
         case .POST:
+            guard parsedPath.resourceId == nil else {
+                throw SCIMServerError.methodNotAllowed(allowed: [.GET, .PUT, .PATCH, .DELETE])
+            }
             guard let body = request.body else {
                 throw SCIMServerError.badRequest(detail: "Request body required", scimType: .invalidSyntax)
             }
@@ -205,6 +214,16 @@ public actor SCIMRequestProcessor {
     }
 
     // MARK: - Service Provider Endpoints
+
+    /// The discovery endpoints can only be read, and not filtered (RFC 7644 Section 4).
+    private func requireDiscoveryRead(_ request: SCIMRequest) throws(SCIMServerError) {
+        guard request.method == .GET else {
+            throw .methodNotAllowed(allowed: [.GET])
+        }
+        guard request.queryParameters["filter"] == nil else {
+            throw .forbidden(detail: "This endpoint can't be filtered")
+        }
+    }
 
     private func handleServiceProviderConfig() throws -> SCIMResponse {
         guard let config = configuration.serviceProviderConfig else {

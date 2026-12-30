@@ -71,19 +71,8 @@ public struct SCIMServerQuery: Sendable, Hashable {
             self.filter = nil
         }
 
-        // Parse attributes
-        if let attrs = parameters["attributes"], !attrs.isEmpty {
-            self.attributes = attrs.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-        } else {
-            self.attributes = nil
-        }
-
-        // Parse excluded attributes
-        if let excludedAttrs = parameters["excludedAttributes"], !excludedAttrs.isEmpty {
-            self.excludedAttributes = excludedAttrs.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-        } else {
-            self.excludedAttributes = nil
-        }
+        self.attributes = Self.attributeList(parameters["attributes"])
+        self.excludedAttributes = Self.attributeList(parameters["excludedAttributes"])
 
         // Parse sorting
         self.sortBy = parameters["sortBy"]
@@ -106,6 +95,33 @@ public struct SCIMServerQuery: Sendable, Hashable {
         } else {
             self.count = min(defaultCount, maxResults)
         }
+    }
+
+    /// Splits the comma-separated value of `attributes` or `excludedAttributes`.
+    static func attributeList(_ parameter: String?) -> [String]? {
+        guard let parameter, !parameter.isEmpty else { return nil }
+        return parameter.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    /// Initialize from the body of a `POST /.search` request (RFC 7644 Section 3.4.3)
+    /// - Parameters:
+    ///   - request: The decoded request body
+    ///   - maxResults: Maximum allowed results (server configuration)
+    ///   - defaultCount: Default page size if not specified
+    public init(
+        from request: SCIMSearchRequest,
+        maxResults: Int = 1000,
+        defaultCount: Int = 100
+    ) throws(SCIMServerError) {
+        var parameters: [String: String] = [:]
+        parameters["filter"] = request.filter
+        parameters["attributes"] = request.attributes?.joined(separator: ",")
+        parameters["excludedAttributes"] = request.excludedAttributes?.joined(separator: ",")
+        parameters["sortBy"] = request.sortBy
+        parameters["sortOrder"] = request.sortOrder
+        parameters["startIndex"] = request.startIndex.map(String.init)
+        parameters["count"] = request.count.map(String.init)
+        try self.init(from: parameters, maxResults: maxResults, defaultCount: defaultCount)
     }
 
     /// The zero-based offset for array slicing

@@ -253,6 +253,7 @@ public struct SCIMSchemaAttribute: Codable, Sendable, Hashable {
     public let mutability: String?
     public let returned: String?
     public let uniqueness: String?
+    public let referenceTypes: [String]?
     public let subAttributes: [SCIMSchemaAttribute]?
     
     public init(
@@ -266,6 +267,7 @@ public struct SCIMSchemaAttribute: Codable, Sendable, Hashable {
         mutability: String? = nil,
         returned: String? = nil,
         uniqueness: String? = nil,
+        referenceTypes: [String]? = nil,
         subAttributes: [SCIMSchemaAttribute]? = nil
     ) {
         self.name = name
@@ -278,6 +280,7 @@ public struct SCIMSchemaAttribute: Codable, Sendable, Hashable {
         self.mutability = mutability
         self.returned = returned
         self.uniqueness = uniqueness
+        self.referenceTypes = referenceTypes
         self.subAttributes = subAttributes
     }
 }

@@ -32,6 +32,12 @@ public enum SCIMServerError: Error, Sendable, Hashable {
     /// Too many results (400)
     case tooMany(maxResults: Int)
 
+    /// The endpoint has no such method (405)
+    case methodNotAllowed(allowed: [SCIMHTTPMethod])
+
+    /// The resource is no longer at the version in `If-Match` (412)
+    case preconditionFailed(detail: String)
+
     /// Internal server error (500)
     case internalError(detail: String)
 
@@ -48,6 +54,10 @@ public enum SCIMServerError: Error, Sendable, Hashable {
             return 401
         case .forbidden:
             return 403
+        case .methodNotAllowed:
+            return 405
+        case .preconditionFailed:
+            return 412
         case .internalError:
             return 500
         }
@@ -115,6 +125,18 @@ public enum SCIMServerError: Error, Sendable, Hashable {
                 detail: "Too many results. Maximum allowed is \(maxResults)",
                 status: String(statusCode),
                 scimType: SCIMErrorType.tooMany.rawValue
+            )
+        case .methodNotAllowed(let allowed):
+            return SCIMErrorResponse(
+                detail: "This endpoint only accepts \(allowed.map(\.rawValue).joined(separator: ", "))",
+                status: String(statusCode),
+                scimType: nil
+            )
+        case .preconditionFailed(let detail):
+            return SCIMErrorResponse(
+                detail: detail,
+                status: String(statusCode),
+                scimType: nil
             )
         case .internalError(let detail):
             return SCIMErrorResponse(

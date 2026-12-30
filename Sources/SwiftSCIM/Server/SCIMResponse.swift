@@ -73,16 +73,20 @@ extension SCIMResponse {
     }
 
     /// Create a 304 Not Modified response
-    public static func notModified() -> SCIMResponse {
-        SCIMResponse(statusCode: 304, headers: [:], body: nil)
+    public static func notModified(etag: String? = nil) -> SCIMResponse {
+        SCIMResponse(statusCode: 304, headers: etag.map { ["ETag": $0] } ?? [:], body: nil)
     }
 
     /// Create an error response from a SCIMServerError
     public static func error(_ error: SCIMServerError) -> SCIMResponse {
         let errorResponse = error.errorResponse
+        var headers = scimHeaders
+        if case .methodNotAllowed(let allowed) = error {
+            headers["Allow"] = allowed.map(\.rawValue).joined(separator: ", ")
+        }
         do {
             let body = try defaultEncoder.encode(errorResponse)
-            return SCIMResponse(statusCode: error.statusCode, headers: scimHeaders, body: body)
+            return SCIMResponse(statusCode: error.statusCode, headers: headers, body: body)
         } catch {
             // Fallback if encoding fails
             return SCIMResponse(statusCode: 500, headers: scimHeaders, body: nil)

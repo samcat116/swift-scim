@@ -5,6 +5,16 @@ import Foundation
 /// Implement this protocol for each resource type (User, Group, custom resources).
 /// The handler is responsible for CRUD operations and search functionality.
 ///
+/// `SCIMRequestProcessor` takes care of the rest:
+/// - It applies `attributes` and `excludedAttributes` to every response.
+/// - It compares `If-Match` and `If-None-Match` with `meta.version`. The check runs
+///   just before the change, so two changes at the same moment can both pass it. A
+///   handler that locks the resource can rule that out by calling
+///   `SCIMRequestContext.requireMatch(version:)` again under its lock.
+///
+/// The handler applies the filter, the sort order and the page in `search`, because
+/// a database does that better than a pass over every resource.
+///
 /// Example implementation:
 /// ```swift
 /// struct UserHandler: SCIMResourceHandler {
@@ -71,6 +81,10 @@ public protocol SCIMResourceHandler<Resource>: Sendable {
     func delete(id: String, context: SCIMRequestContext) async throws
 
     /// Search/list resources
+    ///
+    /// Apply `query.filter`, `sortBy`, `sortOrder`, `startIndex` and `count` here, and
+    /// throw `SCIMServerError.invalidFilter` for a filter that you can't evaluate:
+    /// leaving it out would answer with resources that nobody asked for.
     /// - Parameters:
     ///   - query: Query parameters (filter, pagination, sorting)
     ///   - context: Request context
@@ -132,7 +146,6 @@ public protocol SCIMResourceHandlerBox: Sendable {
 public struct SCIMResourceHandlerBoxImpl<H: SCIMResourceHandler>: SCIMResourceHandlerBox {
     private let handler: H
     private let decoder: JSONDecoder
-    private let encoder: JSONEncoder
 
     public var endpoint: String { H.endpoint }
     public var schemaURI: String { H.schemaURI }
@@ -140,11 +153,10 @@ public struct SCIMResourceHandlerBoxImpl<H: SCIMResourceHandler>: SCIMResourceHa
     public init(_ handler: H) {
         self.handler = handler
         self.decoder = SCIMRequest.defaultDecoder
-        self.encoder = SCIMResponse.defaultEncoder
     }
 
     public func handleCreate(body: Data, context: SCIMRequestContext) async throws -> SCIMResponse {
-        let resource = try decoder.decode(H.Resource.self, from: body)
+        let resource = try SCIMRequest.decode(H.Resource.self, from: body, using: decoder)
         let created = try await handler.create(resource, context: context)
 
         guard let id = created.id else {
@@ -152,40 +164,62 @@ public struct SCIMResourceHandlerBoxImpl<H: SCIMResourceHandler>: SCIMResourceHa
         }
 
         let location = context.resourceLocation(endpoint: endpoint, id: id)
-        let etag = created.meta?.version
-        return try SCIMResponse.created(created, location: location, etag: etag)
+        return try SCIMResponse.created(
+            context.project(created), location: location, etag: created.meta?.version)
     }
 
     public func handleGet(id: String, context: SCIMRequestContext) async throws -> SCIMResponse {
         let resource = try await handler.get(id: id, context: context)
-        let location = context.resourceLocation(endpoint: endpoint, id: id)
-        let etag = resource.meta?.version
-        return try SCIMResponse.ok(resource, location: location, etag: etag)
+        let version = resource.meta?.version
+        if let ifNoneMatch = context.request.ifNoneMatch, SCIMETag.matches(ifNoneMatch, version: version) {
+            return SCIMResponse.notModified(etag: version)
+        }
+        return try respond(with: resource, id: id, context: context)
     }
 
     public func handleReplace(id: String, body: Data, context: SCIMRequestContext) async throws -> SCIMResponse {
-        let resource = try decoder.decode(H.Resource.self, from: body)
+        let resource = try SCIMRequest.decode(H.Resource.self, from: body, using: decoder)
+        try await requireMatch(id: id, context: context)
         let updated = try await handler.replace(id: id, with: resource, context: context)
-        let location = context.resourceLocation(endpoint: endpoint, id: id)
-        let etag = updated.meta?.version
-        return try SCIMResponse.ok(updated, location: location, etag: etag)
+        return try respond(with: updated, id: id, context: context)
     }
 
     public func handleDelete(id: String, context: SCIMRequestContext) async throws -> SCIMResponse {
+        try await requireMatch(id: id, context: context)
         try await handler.delete(id: id, context: context)
         return SCIMResponse.noContent()
     }
 
     public func handleSearch(query: SCIMServerQuery, context: SCIMRequestContext) async throws -> SCIMResponse {
         let response = try await handler.search(query: query, context: context)
-        return try SCIMResponse.ok(response)
+        guard query.attributes != nil || query.excludedAttributes != nil else {
+            return try SCIMResponse.ok(response)
+        }
+        var projected = try SCIMValue(encoding: response).objectValue ?? [:]
+        projected["Resources"] = .array(
+            (projected["Resources"]?.arrayValue ?? []).map { SCIMAttributeProjector.project($0, using: query) })
+        return try SCIMResponse.ok(SCIMValue.object(projected))
     }
 
     public func handlePatch(id: String, body: Data, context: SCIMRequestContext) async throws -> SCIMResponse {
-        let patchRequest = try decoder.decode(SCIMPatchRequest.self, from: body)
+        let patchRequest = try SCIMRequest.decode(SCIMPatchRequest.self, from: body, using: decoder)
+        try await requireMatch(id: id, context: context)
         let patched = try await handler.patch(id: id, operations: patchRequest.Operations, context: context)
-        let location = context.resourceLocation(endpoint: endpoint, id: id)
-        let etag = patched.meta?.version
-        return try SCIMResponse.ok(patched, location: location, etag: etag)
+        return try respond(with: patched, id: id, context: context)
+    }
+
+    private func respond(
+        with resource: H.Resource, id: String, context: SCIMRequestContext
+    ) throws -> SCIMResponse {
+        try SCIMResponse.ok(
+            context.project(resource),
+            location: context.resourceLocation(endpoint: endpoint, id: id),
+            etag: resource.meta?.version)
+    }
+
+    /// Refuses a change to a version that the client hasn't seen.
+    private func requireMatch(id: String, context: SCIMRequestContext) async throws {
+        guard context.request.ifMatch != nil else { return }
+        try context.requireMatch(version: await handler.get(id: id, context: context).meta?.version)
     }
 }

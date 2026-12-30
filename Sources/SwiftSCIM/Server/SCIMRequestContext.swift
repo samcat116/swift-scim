@@ -51,6 +51,24 @@ public struct SCIMRequestContext: Sendable, Hashable {
         self.metadata = metadata
     }
 
+    /// Refuses the request if it has an `If-Match` header that doesn't name this version.
+    ///
+    /// The processor does this before every change. Call it again where you hold a lock
+    /// on the resource, so that nobody can change it in between.
+    /// - Throws: `SCIMServerError.preconditionFailed`
+    public func requireMatch(version: String?) throws(SCIMServerError) {
+        guard let ifMatch = request.ifMatch, !SCIMETag.matches(ifMatch, version: version) else { return }
+        throw .preconditionFailed(detail: "The resource has changed since the version in If-Match")
+    }
+
+    /// The resource with only the attributes that the request asks for.
+    func project<R: SCIMResource>(_ resource: R) throws(SCIMServerError) -> SCIMValue {
+        try SCIMAttributeProjector.project(
+            SCIMValue(encoding: resource),
+            attributes: SCIMServerQuery.attributeList(request.queryParameters["attributes"]),
+            excludedAttributes: SCIMServerQuery.attributeList(request.queryParameters["excludedAttributes"]))
+    }
+
     /// Generate a resource location URL
     /// - Parameters:
     ///   - endpoint: The resource endpoint (e.g., "Users")

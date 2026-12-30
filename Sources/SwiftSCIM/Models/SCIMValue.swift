@@ -166,7 +166,7 @@ extension SCIMValue {
     ///
     /// Foundation's own message ("The data couldn't be read because it is
     /// missing.") names neither the attribute nor the problem.
-    private static func describe(_ error: DecodingError) -> String {
+    static func describe(_ error: DecodingError) -> String {
         func path(_ context: DecodingError.Context) -> String {
             context.codingPath.map(\.stringValue).joined(separator: ".")
         }
