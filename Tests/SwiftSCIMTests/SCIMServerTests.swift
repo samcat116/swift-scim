@@ -56,6 +56,38 @@ import Foundation
 // MARK: - Patch application
 
 @Suite struct PatchApplicatorTests {
+    /// RFC 7644 section 3.5.2: only one value can be the primary one.
+    @Test("A value that becomes primary takes over from the one that was", arguments: [
+        SCIMPatchOperation(
+            op: .add, path: "emails",
+            value: .array([.object(["value": .string("b@x.com"), "primary": .boolean(true)])])),
+        SCIMPatchOperation(
+            op: .add, path: nil,
+            value: .object([
+                "emails": .array([.object(["value": .string("b@x.com"), "primary": .boolean(true)])])
+            ])),
+        SCIMPatchOperation(op: .replace, path: "emails[type eq \"home\"].primary", value: .boolean(true)),
+    ])
+    func newPrimary(operation: SCIMPatchOperation) throws {
+        let user = SCIMUser(userName: "jdoe", emails: [
+            SCIMMultiValuedAttribute(value: "a@x.com", type: "work", primary: true),
+            SCIMMultiValuedAttribute(value: "h@x.com", type: "home"),
+        ])
+        let emails = try #require(try SCIMPatchApplicator.apply([operation], to: user).emails)
+        #expect(emails.first { $0.value == "a@x.com" }?.primary == false)
+        #expect(emails.filter { $0.primary == true }.map(\.value) == [operation.op == .add ? "b@x.com" : "h@x.com"])
+    }
+
+    @Test("A value that isn't primary leaves the primary one alone")
+    func otherValue() throws {
+        let user = SCIMUser(userName: "jdoe", emails: [
+            SCIMMultiValuedAttribute(value: "a@x.com", type: "work", primary: true)
+        ])
+        let addition = SCIMPatchOperation(
+            op: .add, path: "emails", value: .array([.object(["value": .string("b@x.com")])]))
+        #expect(try SCIMPatchApplicator.apply([addition], to: user).emails?.map(\.primary) == [true, nil])
+    }
+
     private let user = SCIMUser(
         id: "1",
         userName: "jdoe",
@@ -175,6 +207,7 @@ import Foundation
         #expect(object["displayName"] == .string("John Doe"))
         #expect(object["id"] == .string("1"))
         #expect(object["schemas"] != nil)
+        #expect(object["meta"] == nil)
         #expect(object["password"] == nil)
         #expect(object["userName"] == nil)
     }
@@ -212,6 +245,68 @@ import Foundation
     }
 }
 
+@Suite struct AttributeNameTests {
+    private static let enterprise = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"
+    private let value = SCIMValue.object([
+        "schemas": .array([.string("urn:ietf:params:scim:schemas:core:2.0:User"), .string(enterprise)]),
+        "id": .string("1"),
+        "name": .object(["familyName": .string("Doe"), "givenName": .string("John")]),
+        "userName": .string("jdoe"),
+        "emails": .array([.object(["value": .string("a@b.c"), "type": .string("work")])]),
+        enterprise: .object(["department": .string("eng"), "costCenter": .string("7")]),
+    ])
+
+    private func included(_ attributes: String...) -> [String: SCIMValue] {
+        var object = SCIMAttributeProjector.include(attributes: attributes, in: value).objectValue ?? [:]
+        object["schemas"] = nil
+        object["id"] = nil
+        return object
+    }
+
+    @Test func namesIgnoreCase() {
+        #expect(included("USERNAME", "Name.FAMILYname") == [
+            "userName": .string("jdoe"), "name": .object(["familyName": .string("Doe")]),
+        ])
+        #expect(SCIMAttributeProjector.exclude(attributes: ["username", "ID"], from: value)["userName"] == nil)
+        #expect(SCIMAttributeProjector.exclude(attributes: ["username", "ID"], from: value)["id"] != nil)
+    }
+
+    @Test(arguments: [
+        ["urn:ietf:params:scim:schemas:core:2.0:User", enterprise],
+        [enterprise, "urn:ietf:params:scim:schemas:core:2.0:User"],
+    ])
+    func anExtensionWithoutValuesDoesNotNameCoreAttributes(schemas: [String]) {
+        let value = SCIMValue.object([
+            "schemas": .array(schemas.map { .string($0) }), "id": .string("1"), "displayName": .string("John"),
+        ])
+        let attribute = "\(Self.enterprise):displayName"
+        #expect(SCIMAttributeProjector.include(attributes: [attribute], in: value)["displayName"] == nil)
+        #expect(SCIMAttributeProjector.exclude(attributes: [attribute], from: value)["displayName"] != nil)
+        let core = "urn:ietf:params:scim:schemas:core:2.0:User:displayName"
+        #expect(SCIMAttributeProjector.include(attributes: [core], in: value)["displayName"] != nil)
+        #expect(SCIMAttributeProjector.exclude(attributes: [core], from: value)["displayName"] == nil)
+    }
+
+    @Test func namesCanStartWithTheirSchema() {
+        #expect(included("urn:ietf:params:scim:schemas:core:2.0:User:name.givenName") == [
+            "name": .object(["givenName": .string("John")])
+        ])
+        #expect(included("\(Self.enterprise):department") == [
+            Self.enterprise: .object(["department": .string("eng")])
+        ])
+        #expect(included(Self.enterprise) == [Self.enterprise: value[Self.enterprise]!])
+    }
+
+    @Test func unknownNamesSelectNothing() {
+        #expect(included("nope", "urn:other:thing", "", ".").isEmpty)
+    }
+
+    @Test func aWholeAttributeWinsOverItsParts() {
+        #expect(included("emails.value", "emails") == ["emails": value["emails"]!])
+        #expect(included("name.familyName", "name.givenName") == ["name": value["name"]!])
+    }
+}
+
 // MARK: - Path parsing
 
 @Suite struct PathParserTests {
@@ -244,29 +339,186 @@ import Foundation
 
 // MARK: - Request processing
 
-private struct StubUserHandler: SCIMResourceHandler {
+/// Holds one user, "1", at version `W/"1"`, and records what reaches it.
+private actor StubUserHandler: SCIMResourceHandler {
     typealias Resource = SCIMUser
     static let endpoint = "Users"
     static let schemaURI = "urn:ietf:params:scim:schemas:core:2.0:User"
 
-    func create(_ r: SCIMUser, context: SCIMRequestContext) async throws -> SCIMUser { r }
-    func get(id: String, context: SCIMRequestContext) async throws -> SCIMUser {
-        SCIMUser(id: id, userName: "jdoe", displayName: "John")
+    private(set) var changes = 0
+    private(set) var lastQuery: SCIMServerQuery?
+
+    private func user(id: String) -> SCIMUser {
+        SCIMUser(
+            id: id, meta: SCIMResourceMeta(resourceType: "User", version: "W/\"1\""), userName: "jdoe",
+            displayName: "John")
     }
-    func replace(id: String, with r: SCIMUser, context: SCIMRequestContext) async throws -> SCIMUser { r }
-    func delete(id: String, context: SCIMRequestContext) async throws {}
+
+    func create(_ r: SCIMUser, context: SCIMRequestContext) async throws -> SCIMUser {
+        changes += 1
+        var created = r
+        created.id = "2"
+        return created
+    }
+    func get(id: String, context: SCIMRequestContext) async throws -> SCIMUser {
+        guard id == "1" else { throw SCIMServerError.notFound(resourceType: "User", id: id) }
+        return user(id: id)
+    }
+    func replace(id: String, with r: SCIMUser, context: SCIMRequestContext) async throws -> SCIMUser {
+        changes += 1
+        return r
+    }
+    func delete(id: String, context: SCIMRequestContext) async throws { changes += 1 }
     func search(query: SCIMServerQuery, context: SCIMRequestContext) async throws -> SCIMListResponse<SCIMUser> {
-        SCIMListResponse(totalResults: 0, resources: [])
+        lastQuery = query
+        return SCIMListResponse(totalResults: 1, resources: [user(id: "1")])
     }
 }
 
 @Suite struct RequestProcessorTests {
+    private let handler = StubUserHandler()
+
     private func makeProcessor() async -> SCIMRequestProcessor {
         let processor = SCIMRequestProcessor(
             configuration: .init(baseURL: URL(string: "https://x.test/scim/v2")!)
         )
-        await processor.register(StubUserHandler())
+        await processor.register(handler)
         return processor
+    }
+
+    private func send(
+        _ method: SCIMHTTPMethod, _ path: String, query: [String: String] = [:],
+        headers: [String: String] = [:], body: String? = nil
+    ) async -> SCIMResponse {
+        await makeProcessor().process(
+            SCIMRequest(
+                method: method, path: path, queryParameters: query, headers: headers,
+                body: body.map { Data($0.utf8) }))
+    }
+
+    private func json(_ response: SCIMResponse) throws -> SCIMValue {
+        try JSONDecoder().decode(SCIMValue.self, from: #require(response.body))
+    }
+
+    private static let user = #"{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"userName":"jdoe"}"#
+    private static let patch = #"""
+        {"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+         "Operations":[{"op":"replace","path":"displayName","value":"Jane"}]}
+        """#
+
+    // MARK: Bodies
+
+    @Test(arguments: [
+        (SCIMHTTPMethod.POST, "/Users"), (.PUT, "/Users/1"), (.PATCH, "/Users/1"), (.POST, "/Users/.search"),
+    ])
+    func aBrokenBodyIsA400(method: SCIMHTTPMethod, path: String) async throws {
+        for body in ["{", "", "nonsense", "{\"schemas\":["] {
+            let response = await send(method, path, body: body)
+            #expect(response.statusCode == 400, "\(body)")
+            #expect(try json(response)["scimType"] == .string("invalidSyntax"), "\(body)")
+        }
+        let response = await send(method, path, body: #"{"schemas":7}"#)
+        #expect(response.statusCode == 400)
+        #expect(try json(response)["scimType"] == .string("invalidValue"))
+        #expect(await handler.changes == 0)
+    }
+
+    @Test func aMissingAttributeIsNamed() async throws {
+        let response = await send(.POST, "/Users", body: #"{"schemas":[]}"#)
+        #expect(response.statusCode == 400)
+        #expect(try json(response)["detail"]?.stringValue?.contains("userName") == true)
+    }
+
+    // MARK: Search
+
+    @Test func searchReadsItsBody() async throws {
+        let response = await send(
+            .POST, "/Users/.search", query: ["filter": #"userName eq "ignored""#],
+            body: #"""
+                {"schemas":["urn:ietf:params:scim:api:messages:2.0:SearchRequest"],
+                 "filter":"userName eq \"jdoe\"","attributes":["displayName"],"sortBy":"userName",
+                 "sortOrder":"descending","startIndex":3,"count":2}
+                """#)
+        #expect(response.statusCode == 200)
+        let query = try #require(await handler.lastQuery)
+        #expect(query.filterString == #"userName eq "jdoe""#)
+        #expect(query.sortBy == "userName")
+        #expect(query.sortOrder == .descending)
+        #expect(query.startIndex == 3)
+        #expect(query.count == 2)
+        let user = try #require(json(response)["Resources"]?.arrayValue?.first?.objectValue)
+        #expect(Set(user.keys) == ["schemas", "id", "displayName"])
+    }
+
+    @Test func searchRefusesABadFilterAndOtherMethods() async throws {
+        let bad = await send(
+            .POST, "/Users/.search", body: #"{"schemas":[],"filter":"userName eq"}"#)
+        #expect(bad.statusCode == 400)
+        #expect(try json(bad)["scimType"] == .string("invalidFilter"))
+        let get = await send(.GET, "/Users/.search")
+        #expect(get.statusCode == 405)
+        #expect(get.headers["Allow"] == "POST")
+        #expect(await handler.lastQuery == nil)
+    }
+
+    // MARK: Methods
+
+    @Test(arguments: ["/ServiceProviderConfig", "/ResourceTypes", "/Schemas"])
+    func discoveryIsReadOnly(path: String) async throws {
+        #expect(await send(.GET, path).statusCode == 200)
+        #expect(await send(.GET, path, query: ["filter": "id pr"]).statusCode == 403)
+        for method in [SCIMHTTPMethod.POST, .PUT, .PATCH, .DELETE] {
+            let response = await send(method, path, body: "{}")
+            #expect(response.statusCode == 405)
+            #expect(response.headers["Allow"] == "GET")
+        }
+    }
+
+    @Test func createTakesNoID() async {
+        #expect(await send(.POST, "/Users/1", body: Self.user).statusCode == 405)
+        #expect(await handler.changes == 0)
+    }
+
+    // MARK: Attributes
+
+    @Test func everyAnswerKeepsToTheRequestedAttributes() async throws {
+        let query = ["attributes": "displayName"]
+        for (method, path, body) in [
+            (SCIMHTTPMethod.GET, "/Users/1", nil), (.PATCH, "/Users/1", Self.patch), (.POST, "/Users", Self.user),
+        ] {
+            let object = try #require(json(await send(method, path, query: query, body: body)).objectValue)
+            #expect(object["userName"] == nil)
+            #expect(object["id"] != nil)
+        }
+        let list = try json(await send(.GET, "/Users", query: ["excludedAttributes": "displayName,meta"]))
+        #expect(list["totalResults"] == .int(1))
+        let user = try #require(list["Resources"]?.arrayValue?.first?.objectValue)
+        #expect(Set(user.keys) == ["schemas", "id", "userName"])
+    }
+
+    // MARK: Versions
+
+    @Test(arguments: [
+        ("W/\"1\"", true), ("\"1\"", true), ("*", true), ("W/\"0\", W/\"1\"", true),
+        ("W/\"2\"", false), ("\"1,2\"", false), ("", false),
+    ])
+    func changesNeedTheirVersion(ifMatch: String, isCurrent: Bool) async throws {
+        for (method, body, success) in [
+            (SCIMHTTPMethod.PUT, Self.user, 200), (.PATCH, Self.patch, 200), (.DELETE, nil, 204),
+        ] {
+            let before = await handler.changes
+            let response = await send(method, "/Users/1", headers: ["If-Match": ifMatch], body: body)
+            #expect(response.statusCode == (isCurrent ? success : 412))
+            #expect(await handler.changes == before + (isCurrent ? 1 : 0))
+        }
+        let read = await send(.GET, "/Users/1", headers: ["if-none-match": ifMatch])
+        #expect(read.statusCode == (isCurrent ? 304 : 200))
+        #expect(read.headers["ETag"] == "W/\"1\"")
+        #expect((read.body == nil) == isCurrent)
+    }
+
+    @Test func aMissingResourceIsA404WhateverTheVersion() async {
+        #expect(await send(.DELETE, "/Users/9", headers: ["If-Match": "*"]).statusCode == 404)
     }
 
     @Test func patchThatBreaksTheResourceIsA400() async throws {

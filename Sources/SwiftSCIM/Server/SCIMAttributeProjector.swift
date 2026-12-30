@@ -41,19 +41,11 @@ public struct SCIMAttributeProjector {
     /// Project a resource representation down to the requested attributes.
     public static func include(attributes: [String], in value: SCIMValue) -> SCIMValue {
         guard let object = value.objectValue else { return value }
-
-        // `schemas`, `id`, and `meta` are always returned (RFC 7643 §7,
-        // "returned: always").
-        var result: [String: SCIMValue] = [:]
+        let paths = attributes.compactMap { path(of: $0, in: object) }
+        guard var result = project(value, keeping: paths).objectValue else { return value }
         for key in Self.alwaysReturned {
             if let existing = object[key] { result[key] = existing }
         }
-
-        for (root, subPaths) in Self.group(attributes) {
-            guard let existing = object[root] else { continue }
-            result[root] = subPaths.isEmpty ? existing : project(existing, keeping: subPaths)
-        }
-
         return .object(result)
     }
 
@@ -70,14 +62,10 @@ public struct SCIMAttributeProjector {
         guard var object = value.objectValue else { return value }
 
         for attribute in excludedAttributes {
-            let components = attribute.split(separator: ".").map(String.init)
-            guard let root = components.first, !Self.neverExcluded.contains(root) else { continue }
-
-            if components.count == 1 {
-                object.removeValue(forKey: root)
-            } else if let child = object[root] {
-                object[root] = remove(Array(components.dropFirst()), from: child)
-            }
+            guard let path = path(of: attribute, in: object), let root = path.first,
+                !Self.alwaysReturned.contains(where: { $0.caseInsensitiveCompare(root) == .orderedSame })
+            else { continue }
+            object = remove(path, from: .object(object)).objectValue ?? object
         }
 
         return .object(object)
@@ -97,66 +85,81 @@ public struct SCIMAttributeProjector {
 
     /// Apply projection based on query parameters.
     public static func project(_ value: SCIMValue, using query: SCIMServerQuery) -> SCIMValue {
-        if let attributes = query.attributes, !attributes.isEmpty {
+        project(value, attributes: query.attributes, excludedAttributes: query.excludedAttributes)
+    }
+
+    static func project(
+        _ value: SCIMValue, attributes: [String]?, excludedAttributes: [String]?
+    ) -> SCIMValue {
+        if let attributes, !attributes.isEmpty {
             return include(attributes: attributes, in: value)
         }
-        if let excluded = query.excludedAttributes, !excluded.isEmpty {
-            return exclude(attributes: excluded, from: value)
+        if let excludedAttributes, !excludedAttributes.isEmpty {
+            return exclude(attributes: excludedAttributes, from: value)
         }
         return value
     }
 
     // MARK: - Private Helpers
 
-    private static let alwaysReturned = ["schemas", "id", "meta"]
-    private static let neverExcluded: Set<String> = ["schemas", "id"]
+    /// Returned whatever the client asks for (RFC 7643 Section 7, "returned: always").
+    private static let alwaysReturned = ["schemas", "id"]
 
-    /// Group `["name.familyName", "name.givenName", "emails"]` into
-    /// `["name": [["familyName"], ["givenName"]], "emails": []]`.
-    private static func group(_ attributes: [String]) -> [String: [[String]]] {
-        var grouped: [String: [[String]]] = [:]
-        for attribute in attributes {
-            let components = attribute.split(separator: ".").map(String.init)
-            guard let root = components.first else { continue }
-            let tail = Array(components.dropFirst())
-            if tail.isEmpty {
-                // A bare root selects the whole attribute, overriding any
-                // narrower sub-attribute selections for it.
-                grouped[root] = []
-            } else if grouped[root] == nil {
-                grouped[root] = [tail]
-            } else if grouped[root]?.isEmpty == false {
-                grouped[root]?.append(tail)
-            }
+    /// Splits an attribute such as `name.familyName` or
+    /// `urn:ietf:params:scim:schemas:core:2.0:User:name.familyName` into its names.
+    ///
+    /// A schema's URI has dots too, so it is taken off first. The attributes of an
+    /// extension sit in an object under its URI, those of the core schema don't.
+    /// - Returns: nil for the attribute of a schema that the resource doesn't have.
+    private static func path(of attribute: String, in object: [String: SCIMValue]) -> [String]? {
+        guard attribute.lowercased().hasPrefix("urn:") else {
+            let names = names(in: attribute[...])
+            return names.isEmpty ? nil : names
         }
-        return grouped
+        let schemas = (object["schemas"]?.arrayValue ?? []).compactMap(\.stringValue)
+        // An extension without values has no object either. The core schema is the one
+        // that says so, or else the one that comes first.
+        let withoutObject = schemas.filter { key($0, in: object) == nil }
+        let core = withoutObject.first { $0.lowercased().contains(":schemas:core:") } ?? withoutObject.first
+        for schema in schemas {
+            guard let range = attribute.range(of: schema, options: [.caseInsensitive, .anchored]) else { continue }
+            let extensionKey = key(schema, in: object).map { [$0] } ?? []
+            let rest = attribute[range.upperBound...]
+            guard rest.isEmpty || rest.first == ":" else { continue }
+            if extensionKey.isEmpty, schema != core { return nil }
+            if rest.isEmpty { return extensionKey.isEmpty ? nil : extensionKey }
+            return extensionKey + names(in: rest.dropFirst())
+        }
+        return nil
+    }
+
+    private static func names(in path: Substring) -> [String] {
+        path.split(separator: "." as Character).map(String.init)
+    }
+
+    /// The object's own spelling of a name. Attribute names ignore case (RFC 7643 Section 2.1).
+    private static func key(_ name: String, in object: [String: SCIMValue]) -> String? {
+        object[name] != nil ? name : object.keys.first { $0.caseInsensitiveCompare(name) == .orderedSame }
     }
 
     /// Keep only the listed sub-paths within a value, descending into arrays.
+    /// An empty path keeps the whole value.
     private static func project(_ value: SCIMValue, keeping paths: [[String]]) -> SCIMValue {
+        guard !paths.contains([]) else { return value }
         if let elements = value.arrayValue {
             return .array(elements.map { project($0, keeping: paths) })
         }
-
         guard let object = value.objectValue else { return value }
 
-        var result: [String: SCIMValue] = [:]
+        var selected: [String: [[String]]] = [:]
         for path in paths {
-            guard let head = path.first, let child = object[head] else { continue }
-            let tail = Array(path.dropFirst())
-
-            if tail.isEmpty {
-                result[head] = child
-            } else {
-                let projected = project(child, keeping: [tail])
-                if let existing = result[head]?.objectValue, let addition = projected.objectValue {
-                    result[head] = .object(existing.merging(addition) { _, new in new })
-                } else {
-                    result[head] = projected
-                }
-            }
+            guard let head = path.first, let key = key(head, in: object) else { continue }
+            selected[key, default: []].append(Array(path.dropFirst()))
         }
-        return .object(result)
+        return .object(
+            selected.reduce(into: [:]) { result, selection in
+                result[selection.key] = object[selection.key].map { project($0, keeping: selection.value) }
+            })
     }
 
     /// Remove a nested path from a value, descending into arrays.
@@ -165,12 +168,14 @@ public struct SCIMAttributeProjector {
             return .array(elements.map { remove(path, from: $0) })
         }
 
-        guard var object = value.objectValue, let head = path.first else { return value }
+        guard var object = value.objectValue, let head = path.first, let key = key(head, in: object) else {
+            return value
+        }
 
         if path.count == 1 {
-            object.removeValue(forKey: head)
-        } else if let child = object[head] {
-            object[head] = remove(Array(path.dropFirst()), from: child)
+            object.removeValue(forKey: key)
+        } else if let child = object[key] {
+            object[key] = remove(Array(path.dropFirst()), from: child)
         }
         return .object(object)
     }

@@ -70,10 +70,24 @@ public struct SCIMRequest: Sendable, Hashable {
         guard let body = body else {
             throw SCIMServerError.badRequest(detail: "Request body is required", scimType: .invalidSyntax)
         }
+        return try Self.decode(type, from: body, using: decoder)
+    }
+
+    /// Decodes a body that a client sent, so whatever is wrong with it is a 400:
+    /// `invalidSyntax` if it isn't JSON, `invalidValue` if an attribute is missing
+    /// or has the wrong type.
+    static func decode<T: Decodable>(
+        _ type: T.Type, from body: Data, using decoder: JSONDecoder = SCIMRequest.defaultDecoder
+    ) throws(SCIMServerError) -> T {
         do {
             return try decoder.decode(type, from: body)
+        } catch let error as DecodingError {
+            if case .dataCorrupted(let context) = error, context.codingPath.isEmpty {
+                throw .badRequest(detail: "The request body is not valid JSON", scimType: .invalidSyntax)
+            }
+            throw .badRequest(detail: SCIMValue.describe(error), scimType: .invalidValue)
         } catch {
-            throw SCIMServerError.badRequest(detail: "Invalid request body: \(error.localizedDescription)", scimType: .invalidSyntax)
+            throw .badRequest(detail: "Invalid request body: \(error)", scimType: .invalidSyntax)
         }
     }
 
